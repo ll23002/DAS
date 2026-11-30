@@ -10,12 +10,14 @@ real:
 
   cable:
     canal_inicial: 1200                   # primer canal (punto del cable) a analizar
-    num_canales: 100                      # cuántos canales analizar
+    num_canales: 600                      # cuántos canales analizar
 
   filtrado:
     frecuencia_muestreo_hz: 50.0          # frecuencia a la que se reducen los datos
     frecuencia_min_hz: 0.8                # frecuencia mínima de interés
     frecuencia_max_hz: 4.5                # frecuencia máxima de interés
+    frecuencias_ignorar_hz: [60.0,30.0,20.0,10.0]        # frecuencias (Hz) a ignorar en dispersión (ej. [10.0, 20.0, 30.0, 60.0] o [])
+    ancho_banda_ignorar_hz: 1.0           # margen +/- Hz alrededor de cada frecuencia a ignorar
 
   correlacion:
     retardo_max_s: 3.5                    # tiempo máximo de la función de Green (se muestra de -T a +T)

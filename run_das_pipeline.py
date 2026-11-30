@@ -244,6 +244,13 @@ def run_pipeline(cfg):
     fk_f_bb_axis = fk_bb_store[0][2]
     fk_k_bb_axis = fk_bb_store[0][3]
 
+    ignore_freqs = real.filtrado.frecuencias_ignorar_hz
+    if ignore_freqs:
+        half_bw = float(real.filtrado.ancho_banda_ignorar_hz)
+        for f_ign in ignore_freqs:
+            mean_fk_bb[np.abs(fk_f_bb_axis - float(f_ign)) <= half_bw, :] = 0.0
+        print(f"  Frecuencias ignoradas (+/- {half_bw:g} Hz): {ignore_freqs}")
+
     # Numeral 2.1: Image c (k vs f, up to 100 Hz)
     p_kf, f_sel_c, k_sel_km = compute_kf_grid(
         mean_fk_bb, fk_f_bb_axis, fk_k_bb_axis, fmax=100.0, kmax_km=25.0

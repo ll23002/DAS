@@ -57,6 +57,13 @@ def _validate_real(real: dict):
         raise ConfigError("La frecuencia mínima debe ser menor que la máxima (real.filtrado)")
     if filtrado["frecuencia_max_hz"] >= filtrado["frecuencia_muestreo_hz"] / 2:
         raise ConfigError("La frecuencia máxima debe ser menor que la mitad de la frecuencia de muestreo")
+    filtrado.setdefault("frecuencias_ignorar_hz", [])
+    filtrado.setdefault("ancho_banda_ignorar_hz", 1.0)
+    ignorar = _require(filtrado, "frecuencias_ignorar_hz", p + "filtrado.", list)
+    for f_val in ignorar:
+        if isinstance(f_val, bool) or not isinstance(f_val, (int, float)) or f_val <= 0:
+            raise ConfigError(f"'{p}filtrado.frecuencias_ignorar_hz' debe contener solo números mayores que cero")
+    _positive(filtrado, ["ancho_banda_ignorar_hz"], p + "filtrado.")
 
     corr = _require(real, "correlacion", p, dict)
     _positive(corr, ["retardo_max_s", "num_fuentes_virtuales", "receptores_paso"], p + "correlacion.")

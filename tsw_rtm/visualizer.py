@@ -11,9 +11,10 @@ Generates:
 
 import matplotlib
 matplotlib.use('Agg')  # Headless backend
+import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
-from typing import Optional, Sequence
+from typing import List, Optional, Sequence
 
 
 def save_matrix_csv(
@@ -142,13 +143,13 @@ def plot_fk_spectra(
         r, c = divmod(idx, ncols)
         ax = axes[r, c]
         im = ax.imshow(
-            d[fsel], aspect='auto', cmap='inferno_r', origin='lower',
+            d[fsel], aspect='auto', cmap='jet', origin='lower',
             extent=[wavenumbers[0], wavenumbers[-1], freqs[fsel][0], freqs[fsel][-1]],
             vmin=vmin, vmax=vmax
         )
         kk = np.linspace(-kmax, kmax, 2)
         for v in vlines:
-            ax.plot(kk, np.abs(kk) * v, '--', color='#0077bb', lw=0.9, alpha=0.85)
+            ax.plot(kk, np.abs(kk) * v, '--', color='white', lw=1.0, alpha=0.9)
         ax.set_xlim(wavenumbers[0], wavenumbers[-1])
         ax.set_ylim(0, fmax_plot)
         ax.set_title(t, fontsize=8)
@@ -201,13 +202,13 @@ def plot_fk_spectra_batches(
         axes = axes[0]
         for ax, d, t in zip(axes, b_spectra, b_titles):
             im = ax.imshow(
-                d[fsel], aspect='auto', cmap='inferno_r', origin='lower',
+                d[fsel], aspect='auto', cmap='jet', origin='lower',
                 extent=[wavenumbers[0], wavenumbers[-1], freqs[fsel][0], freqs[fsel][-1]],
                 vmin=vmin, vmax=vmax
             )
             kk = np.linspace(-kmax, kmax, 2)
             for v in vlines:
-                ax.plot(kk, np.abs(kk) * v, '--', color='#0077bb', lw=0.9, alpha=0.85)
+                ax.plot(kk, np.abs(kk) * v, '--', color='white', lw=1.0, alpha=0.9)
             ax.set_xlim(wavenumbers[0], wavenumbers[-1])
             ax.set_ylim(0, fmax_plot)
             ax.set_title(t, fontsize=8)
@@ -405,7 +406,7 @@ def plot_fk_dispersion_image_c(
         db,
         aspect='auto',
         origin='lower',
-        cmap='hot_r',
+        cmap='jet',
         extent=extent,
         vmin=vmin,
         vmax=vmax
@@ -416,17 +417,21 @@ def plot_fk_dispersion_image_c(
     k_1kms = f_ref / 1.0
     k_4kms = f_ref / 4.0
 
-    ax.plot(f_ref, k_1kms, 'k--', lw=1.2, label="1 km/s")
-    ax.plot(f_ref, k_4kms, 'k--', lw=1.2, label="4 km/s")
+    line_stroke = [pe.withStroke(linewidth=2.4, foreground='black')]
+    ax.plot(f_ref, k_1kms, 'w--', lw=1.2, path_effects=line_stroke, label="1 km/s")
+    ax.plot(f_ref, k_4kms, 'w--', lw=1.2, path_effects=line_stroke, label="4 km/s")
 
     # Place text labels along slopes like figure c)
     if freqs[-1] >= 20:
+        text_stroke = [pe.withStroke(linewidth=2.5, foreground='black')]
         idx_label1 = int(len(f_ref) * 0.22)
         if idx_label1 < len(f_ref) and k_1kms[idx_label1] <= wavenumbers_km[-1]:
-            ax.text(f_ref[idx_label1] - 3.5, k_1kms[idx_label1] - 0.5, "1 km/s", rotation=68, fontsize=10, fontweight='bold')
+            ax.text(f_ref[idx_label1] - 3.5, k_1kms[idx_label1] - 0.5, "1 km/s", rotation=68,
+                    fontsize=10, fontweight='bold', color='white', path_effects=text_stroke)
         idx_label4 = int(len(f_ref) * 0.70)
         if idx_label4 < len(f_ref) and k_4kms[idx_label4] <= wavenumbers_km[-1]:
-            ax.text(f_ref[idx_label4] + 1.0, k_4kms[idx_label4] + 0.3, "4 km/s", rotation=25, fontsize=10, fontweight='bold')
+            ax.text(f_ref[idx_label4] + 1.0, k_4kms[idx_label4] + 0.3, "4 km/s", rotation=25,
+                    fontsize=10, fontweight='bold', color='white', path_effects=text_stroke)
 
     ax.set_xlim(0.0, min(100.0, freqs[-1]))
     ax.set_ylim(0.0, min(25.0, wavenumbers_km[-1]))
@@ -470,9 +475,9 @@ def plot_fv_and_1d_profile(
         norm_fv,
         aspect='auto',
         origin='lower',
-        cmap='hot_r',
+        cmap='jet',
         extent=extent,
-        vmin=0.1,
+        vmin=0.0,
         vmax=1.0
     )
     axes[0].set_xlim(0.0, min(60.0, freqs[-1]))
@@ -485,11 +490,11 @@ def plot_fv_and_1d_profile(
     # Annotations like paper (Normal modes, Leaky modes)
     if freqs[-1] >= 40:
         axes[0].annotate("Normal modes", xy=(25, 1.4), xytext=(35, 1.1),
-                         arrowprops=dict(facecolor='black', arrowstyle='->', lw=1.2),
-                         fontsize=10, fontweight='bold', bbox=dict(boxstyle='round,pad=0.2', facecolor='white', alpha=0.8))
+                         arrowprops=dict(color='white', arrowstyle='->', lw=1.4),
+                         fontsize=10, fontweight='bold', bbox=dict(boxstyle='round,pad=0.2', facecolor='white', alpha=0.85))
         axes[0].annotate("Leaky modes", xy=(55, 2.7), xytext=(45, 3.3),
-                         arrowprops=dict(facecolor='black', arrowstyle='->', lw=1.2),
-                         fontsize=10, fontweight='bold', bbox=dict(boxstyle='round,pad=0.2', facecolor='white', alpha=0.8))
+                         arrowprops=dict(color='white', arrowstyle='->', lw=1.4),
+                         fontsize=10, fontweight='bold', bbox=dict(boxstyle='round,pad=0.2', facecolor='white', alpha=0.85))
 
     # Panel b: 1D Vs profile in depth
     if len(depth_m) > 0 and len(vs_kms) > 0:
@@ -585,16 +590,16 @@ def plot_fs_spectrum(
         norm_fs,
         aspect='auto',
         origin='lower',
-        cmap='hot_r',
+        cmap='jet',
         extent=extent,
-        vmin=0.1,
+        vmin=0.0,
         vmax=1.0
     )
 
     # Reference slowness guide lines (dashed lines as in Figure 1 of page 3)
-    ax.axhline(0.33, color='black', linestyle='--', linewidth=1.0, alpha=0.8)
-    ax.axhline(0.5, color='black', linestyle='--', linewidth=1.0, alpha=0.8)
-    ax.axhline(1.0, color='black', linestyle='--', linewidth=1.0, alpha=0.8)
+    ax.axhline(0.33, color='white', linestyle='--', linewidth=1.0, alpha=0.85)
+    ax.axhline(0.5, color='white', linestyle='--', linewidth=1.0, alpha=0.85)
+    ax.axhline(1.0, color='white', linestyle='--', linewidth=1.0, alpha=0.85)
 
     ax.set_xlim(0.0, min(60.0, freqs[-1]))
     ax.set_ylim(slowness_skm[0], slowness_skm[-1])
