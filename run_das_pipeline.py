@@ -11,6 +11,7 @@ from tsw_rtm.das_io import DASReader, DASFolderReader
 from tsw_rtm.preprocessing import (
     bandpass_filter,
     decimate_time,
+    detect_valid_channels,
     temporal_normalization,
     spectral_whitening,
     fk_filter
@@ -25,10 +26,18 @@ from tsw_rtm.dispersion import (
     compute_fv_spectrum,
     extract_dispersion_and_1d_profile,
     compute_vs30,
+    build_layered_profile,
+    layered_to_grid,
     compute_fs_spectrum
 )
 from tsw_rtm.doc_builder import build_das_guide_docx
 from tsw_rtm.velocity_flood import generate_velocity_flood_models
+from tsw_rtm.wave_energy import (
+    quantify_2d_wave_energy_partition,
+    quantify_real_das_fk_partition,
+    save_wave_energy_csv,
+    build_wave_energy_doc_rows
+)
 from tsw_rtm.wave_solver import WaveSolver2D, ricker_wavelet
 from tsw_rtm.rtm_engine import TSWRTMEngine
 from tsw_rtm.visualizer import (
@@ -43,6 +52,7 @@ from tsw_rtm.visualizer import (
     plot_fv_and_1d_profile,
     plot_depth_zoom_vs30,
     plot_fs_spectrum,
+    plot_wave_energy_partition,
     save_matrix_csv
 )
 
@@ -166,8 +176,15 @@ def run_pipeline(cfg):
 
         dec_data, dt_proc, fs_proc = decimate_time(raw_data, fs_orig, target_fs=target_fs)
         bp_data = bandpass_filter(dec_data, fs=fs_proc, fmin=fmin, fmax=fmax)
-        norm_data = temporal_normalization(bp_data, method='1bit')
-        white_data = spectral_whitening(norm_data, fs=fs_proc, fmin=fmin, fmax=fmax)
+        valid_mask = detect_valid_channels(bp_data)
+        norm_data = temporal_normalization(bp_data, method='1bit', valid_mask=valid_mask)
+        white_data = spectral_whitening(
+            norm_data, fs=fs_proc, fmin=fmin, fmax=fmax,
+            water_level=0.05, valid_mask=valid_mask
+        )
+        if f_idx == 0:
+            n_valid = int(np.sum(valid_mask))
+            print(f"    QC canales: {n_valid}/{num_channels} válidos, {num_channels - n_valid} enmascarados")
 
         fk_pow, fk_f, fk_k = compute_fk_power(bp_data, dt=dt_proc, dx=dx)
         fk_store.append((fname, fk_pow, fk_f, fk_k))
@@ -192,21 +209,44 @@ def run_pipeline(cfg):
 
         if not qc_saved:
             time_proc = np.arange(len(white_data)) * dt_proc
-            n_raw_qc = min(2000, len(time_raw))
-            n_proc_qc = min(int(2 * fs_proc), len(time_proc))
+            total_dur = min(float(time_raw[-1]), float(time_proc[-1]))
+            qc_start_s = 2.0 if total_dur >= 4.0 else 0.0
+            qc_end_s = min(qc_start_s + 2.0, total_dur)
+            raw_i0 = int(round(qc_start_s * fs_orig))
+            raw_i1 = min(int(round(qc_end_s * fs_orig)), len(time_raw))
+            proc_i0 = int(round(qc_start_s * fs_proc))
+            proc_i1 = min(int(round(qc_end_s * fs_proc)), len(time_proc))
             plot_das_raw_and_preprocessed(
-                raw_data=raw_data[:n_raw_qc, :],
-                proc_data=white_data[:n_proc_qc, :],
-                time_raw=time_raw[:n_raw_qc],
-                time_proc=time_proc[:n_proc_qc],
+                raw_data=raw_data[raw_i0:raw_i1, :],
+                proc_data=white_data[proc_i0:proc_i1, :],
+                time_raw=time_raw[raw_i0:raw_i1],
+                time_proc=time_proc[proc_i0:proc_i1],
                 distance_axis=dist_raw - dist_raw[0],
                 save_path=f"{output_dir}/1_das_qc_preprocessing.png"
             )
-            save_matrix_csv(f"{output_dir}/csv/1a_raw_das.csv", raw_data[:n_raw_qc, :], time_raw[:n_raw_qc],
+            save_matrix_csv(f"{output_dir}/csv/1a_raw_das.csv", raw_data[raw_i0:raw_i1, :], time_raw[raw_i0:raw_i1],
                             dist_raw - dist_raw[0], "time_s", "distance_m")
-            save_matrix_csv(f"{output_dir}/csv/1b_preprocessed_das.csv", white_data[:n_proc_qc, :],
-                            time_proc[:n_proc_qc], dist_raw - dist_raw[0], "time_s", "distance_m")
+            save_matrix_csv(f"{output_dir}/csv/1b_preprocessed_das.csv", white_data[proc_i0:proc_i1, :],
+                            time_proc[proc_i0:proc_i1], dist_raw - dist_raw[0], "time_s", "distance_m")
             qc_saved = True
+
+        if f_idx == 0 and any(not valid_mask[s] for s in v_src_local_indices) and np.any(valid_mask):
+            valid_indices = np.where(valid_mask)[0]
+            pre_rec = valid_indices[valid_indices < rec_local_indices[0]]
+            pool = pre_rec if len(pre_rec) >= len(v_src_local_indices) else valid_indices
+            used = {int(s) for s in v_src_local_indices if valid_mask[s]}
+            updated = []
+            for s in v_src_local_indices:
+                if valid_mask[s]:
+                    updated.append(int(s))
+                else:
+                    avail = [int(c) for c in pool if int(c) not in used]
+                    chosen = min(avail, key=lambda c: abs(c - int(s))) if avail else int(pool[np.argmin(np.abs(pool - s))])
+                    used.add(chosen)
+                    updated.append(chosen)
+            v_src_local_indices = updated
+            stacked_ccfs = {src_idx: None for src_idx in v_src_local_indices}
+            print(f"    Fuentes virtuales reubicadas a canales válidos: {[channel_start + s for s in v_src_local_indices]}")
 
         for src_local in v_src_local_indices:
             ccf, lags = compute_cross_correlation(
@@ -262,14 +302,38 @@ def run_pipeline(cfg):
     p_fv, f_sel_v, v_kms = compute_fv_spectrum(
         mean_fk_bb, fk_f_bb_axis, fk_k_bb_axis, fmin=1.0, fmax=95.0, vmin_kms=0.15, vmax_kms=4.0, nv=220
     )
-    v_curve, depth_m, vs_kms = extract_dispersion_and_1d_profile(p_fv, f_sel_v, v_kms, depth_max_m=1000.0)
-    plot_fv_and_1d_profile(f_sel_v, v_kms, p_fv, depth_m, vs_kms, save_path=f"{output_dir}/2_2_fv_and_1d_profile.png")
+    picks = {}
+    v_curve, depth_cont, vs_cont, z_min_resolved, z_max_resolved = extract_dispersion_and_1d_profile(
+        p_fv, f_sel_v, v_kms, depth_max_m=1000.0, dx_m=dx, aperture_m=num_channels * dx,
+        picks_out=picks
+    )
+    # Perfil de capas derivado directamente de las picas crudas (sin suavizado)
+    if len(picks.get('z_m', [])) >= 3:
+        layer_edges, layer_vs = build_layered_profile(picks['z_m'], picks['vs_ms'], depth_max_m=1000.0)
+        depth_m = np.linspace(0.0, 1000.0, 2001)
+        vs_kms = layered_to_grid(layer_edges, layer_vs, depth_m) / 1000.0
+        print("  Capas (z_inicio-z_fin m: Vs m/s): " + "; ".join(
+            f"{a:.0f}-{b:.0f}: {v:.0f}" for a, b, v in zip(layer_edges[:-1], layer_edges[1:], layer_vs)))
+    else:
+        depth_m, vs_kms = depth_cont, vs_cont
+    plot_fv_and_1d_profile(
+        f_sel_v, v_kms, p_fv, depth_m, vs_kms,
+        save_path=f"{output_dir}/2_2_fv_and_1d_profile.png",
+        v_curve_kms=v_curve,
+        z_min_resolved=z_min_resolved,
+        z_max_resolved=z_max_resolved
+    )
     save_matrix_csv(f"{output_dir}/csv/2_2_fv_spectrum.csv", p_fv, v_kms, f_sel_v, "velocity_km_per_s", "freq_Hz")
 
     # Numeral 2.2 c: Zoom 0-400 m and Vs30
     vs30_val, site_class = compute_vs30(depth_m, vs_kms * 1000.0)
-    print(f"  Vs30 calculado a 30 m de profundidad: {vs30_val:.1f} m/s ({site_class})")
-    plot_depth_zoom_vs30(depth_m, vs_kms, vs30_val, site_class, save_path=f"{output_dir}/2_2_c_vs30_depth_zoom.png")
+    print(f"  Vs30 calculado a 30 m de profundidad: {vs30_val:.1f} m/s ({site_class}) [resuelto en z={z_min_resolved:.1f}-{z_max_resolved:.1f} m]")
+    plot_depth_zoom_vs30(
+        depth_m, vs_kms, vs30_val, site_class,
+        save_path=f"{output_dir}/2_2_c_vs30_depth_zoom.png",
+        z_min_resolved=z_min_resolved,
+        z_max_resolved=z_max_resolved
+    )
 
     # Numeral 2.3: F-S
     p_fs, f_sel_s, s_skm = compute_fs_spectrum(
@@ -285,6 +349,7 @@ def run_pipeline(cfg):
 
     print("Extrayendo funciones de Green empíricas...")
     virtual_gathers = []
+    causal_greens = []
     dist_rel = np.arange(num_channels) * dx
 
     for v_idx, src_local in enumerate(v_src_local_indices):
@@ -305,6 +370,7 @@ def run_pipeline(cfg):
 
         offs_km = (dist_rel[rec_local_indices] - dist_rel[src_local]) / 1000.0
         green_full = full_green_function(ccf_i, lags_axis)
+        causal_greens.append(green_full[lags_axis >= 0, :])
         plot_ccf_and_green(
             ccf=ccf_i, green=green_full, lags=lags_axis, offsets_km=offs_km,
             title=f"Source channel #{channel_start + src_local} ({n_files_done} files stacked)",
@@ -409,6 +475,52 @@ def run_pipeline(cfg):
     save_matrix_csv(f"{output_dir}/csv/4_migrated_fault_image.csv", rtm_res.laplacian_image,
                     np.arange(nz) * dz_sim / 1000.0, np.arange(nx) * dx_sim / 1000.0, "depth_km", "distance_km")
 
+    print("Cuantificando porcentajes de ondas emitidas, transmitidas y reflejadas...")
+    probe_src_ix = max(mig.celdas_esponja + 14, min(fault_x_idx - 16, src_sim_ix[-1]))
+    ref_vel = flood_models.sediment_flood if vm.sedimento_a_la_izquierda else flood_models.rock_flood
+    sim_energy = quantify_2d_wave_energy_partition(
+        solver=solver,
+        base_vel=base_vel,
+        ref_vel=ref_vel,
+        fault_x_idx=fault_x_idx,
+        source_ts=src_wave,
+        source_ix=probe_src_ix,
+        source_iz=2,
+        snapshot_interval=mig.intervalo_instantaneas,
+        sediment_is_left=vm.sedimento_a_la_izquierda
+    )
+    real_energy = quantify_real_das_fk_partition(
+        causal_greens=causal_greens,
+        dt=dt_proc,
+        dx_rec=dx * real.correlacion.receptores_paso,
+        rec_x_m=dist_rel[rec_local_indices],
+        fault_x_m=fault_x_idx * dx_sim,
+        vmin=fk_vmin,
+        vmax=fk_vmax,
+        source_labels=[f"#{channel_start + int(s)}" for s in v_src_local_indices]
+    )
+    print(
+        f"  Simulación 2D (sobre emitida 100%): incidente={sim_energy['incident_of_emitted_pct']:.1f}%, "
+        f"transmitida={sim_energy['transmitted_of_emitted_pct']:.1f}%, reflejada={sim_energy['reflected_of_emitted_pct']:.1f}%"
+    )
+    print(
+        f"  Simulación 2D (plano falla 100% inc.): transmitida={sim_energy['transmitted_of_incident_pct']:.1f}%, "
+        f"reflejada={sim_energy['reflected_of_incident_pct']:.1f}% "
+        f"(Fresnel normal: T={sim_energy['fresnel_transmitted_pct']:.1f}%, R={sim_energy['fresnel_reflected_pct']:.1f}%)"
+    )
+    print(
+        f"  Datos reales DAS (F-K direccional): directa/transmitida(+x)={real_energy['mean_fwd_pct']:.1f}%, "
+        f"reflejada/retro(-x)={real_energy['mean_bwd_pct']:.1f}% | "
+        f"post/pre: T={real_energy['mean_trans_post_over_pre_pct']:.1f}%, R={real_energy['mean_refl_pre_over_pre_pct']:.1f}%"
+    )
+    save_wave_energy_csv(f"{output_dir}/csv/4_3_wave_energy_partition.csv", sim_energy, real_energy)
+    plot_wave_energy_partition(
+        sim_stats=sim_energy,
+        real_stats=real_energy,
+        save_path=f"{output_dir}/4_3_wave_energy_partition.png"
+    )
+    energy_rows = build_wave_energy_doc_rows(sim_energy, real_energy)
+
     lado_sed = "izquierda" if vm.sedimento_a_la_izquierda else "derecha"
     parameters = [
         ("Modelo de velocidad", "Velocidad del sedimento en superficie", f"{vm.sedimento_velocidad_ms:g} m/s"),
@@ -432,7 +544,7 @@ def run_pipeline(cfg):
 
     print("\nGenerando documento editable Word/Google Docs...")
     try:
-        doc_file = build_das_guide_docx(output_dir, parameters=parameters)
+        doc_file = build_das_guide_docx(output_dir, parameters=parameters, energy_rows=energy_rows)
         print(f"Documento de guía generado con éxito: '{doc_file}'")
     except Exception as e:
         print(f"Advertencia al generar documento .docx: {e}")

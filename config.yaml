@@ -9,18 +9,18 @@ real:
   max_archivos: null                      # null = usar todos; o un número para usar solo los primeros
 
   cable:
-    canal_inicial: 1200                   # primer canal (punto del cable) a analizar
-    num_canales: 600                      # cuántos canales analizar
+    canal_inicial: 0                   # primer canal (punto del cable) a analizar
+    num_canales: 3000                      # cuántos canales analizar
 
   filtrado:
     frecuencia_muestreo_hz: 50.0          # frecuencia a la que se reducen los datos
     frecuencia_min_hz: 0.8                # frecuencia mínima de interés
     frecuencia_max_hz: 4.5                # frecuencia máxima de interés
     frecuencias_ignorar_hz: [60.0,30.0,20.0,10.0]        # frecuencias (Hz) a ignorar en dispersión (ej. [10.0, 20.0, 30.0, 60.0] o [])
-    ancho_banda_ignorar_hz: 1.0           # margen +/- Hz alrededor de cada frecuencia a ignorar
+    ancho_banda_ignorar_hz: 0.2           # margen +/- Hz alrededor de cada frecuencia a ignorar
 
   correlacion:
-    retardo_max_s: 3.5                    # tiempo máximo de la función de Green (se muestra de -T a +T)
+    retardo_max_s: 8.0                    # tiempo máximo de la función de Green (se muestra de -T a +T)
     num_fuentes_virtuales: 4              # cantidad de fuentes virtuales
     receptores_paso: 4                    # separación entre receptores (en canales)
     offset_forma_onda_km: auto            # distancia de la forma de onda en la figura (auto o un número en km)
@@ -43,7 +43,7 @@ real:
     paso_tiempo_s: 0.0015                 # paso de tiempo de la simulación (s)
     frecuencia_ricker_hz: 2.0             # frecuencia central de la fuente de simulación (Hz)
     celdas_esponja: 20                    # celdas de borde que absorben las ondas
-    intervalo_instantaneas: 2             # cada cuántos pasos se guarda una instantánea
+    intervalo_instantaneas: 4             # cada cuántos pasos se guarda una instantánea
 
 sintetico:
   resultados: resultados/sintetico        # carpeta donde se guardan las figuras

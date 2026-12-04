@@ -51,7 +51,9 @@ def plot_das_raw_and_preprocessed(
     """Plots side-by-side comparison of raw DAS vs preprocessed strain rate (with colorbars)."""
     fig, axes = plt.subplots(1, 2, figsize=(15, 6), sharey=False)
 
-    vmax_raw = np.percentile(np.abs(raw_data), 98)
+    vmax_raw = float(np.percentile(np.abs(raw_data), 98))
+    if vmax_raw == 0:
+        vmax_raw = 1.0
     im_raw = axes[0].imshow(
         raw_data,
         aspect='auto',
@@ -65,7 +67,10 @@ def plot_das_raw_and_preprocessed(
     axes[0].set_ylabel("Time (s)")
     fig.colorbar(im_raw, ax=axes[0], label="Strain rate (micro-strain/s)")
 
-    vmax_proc = np.percentile(np.abs(proc_data), 98)
+    nz_proc = np.abs(proc_data)[proc_data != 0]
+    vmax_proc = float(np.percentile(nz_proc, 98)) if nz_proc.size > 0 else 1.0
+    if vmax_proc == 0:
+        vmax_proc = 1.0
     im_proc = axes[1].imshow(
         proc_data,
         aspect='auto',
@@ -74,7 +79,7 @@ def plot_das_raw_and_preprocessed(
         vmin=-vmax_proc,
         vmax=vmax_proc
     )
-    axes[1].set_title("Preprocessed DAS (Decimated, BP, 1-bit, Whitened)")
+    axes[1].set_title("Preprocessed DAS (Decimated, BP, QC, 1-bit, Whitened)")
     axes[1].set_xlabel("Distance along fiber (km)")
     axes[1].set_ylabel("Time (s)")
     fig.colorbar(im_proc, ax=axes[1], label="Normalized amplitude (a.u.)")
@@ -446,13 +451,30 @@ def plot_fk_dispersion_image_c(
     print(f"Saved figure to {save_path}")
 
 
+def _draw_layered_profile(ax, depth_m, vs_ms, z_lo, z_hi, label, lw=2.2):
+    """
+    Dibuja el perfil de capas (constante por tramos, ya evaluado en una malla fina):
+    trazo continuo en la zona resuelta y punteado en la zona extrapolada.
+    """
+    depth_m = np.asarray(depth_m)
+    vs_ms = np.asarray(vs_ms)
+    resolved = (depth_m >= z_lo) & (depth_m <= z_hi)
+    ax.plot(vs_ms, depth_m, color='crimson', lw=1.6, linestyle='--')
+    if np.any(resolved):
+        ax.plot(vs_ms[resolved], depth_m[resolved], color='crimson', lw=lw, label=label)
+    ax.fill_betweenx(depth_m, 0, vs_ms, color='crimson', alpha=0.15)
+
+
 def plot_fv_and_1d_profile(
     freqs: np.ndarray,
     velocities_kms: np.ndarray,
     power_fv: np.ndarray,
     depth_m: np.ndarray,
     vs_kms: np.ndarray,
-    save_path: str = "2_2_fv_and_1d_profile.png"
+    save_path: str = "2_2_fv_and_1d_profile.png",
+    v_curve_kms: Optional[np.ndarray] = None,
+    z_min_resolved: Optional[float] = None,
+    z_max_resolved: Optional[float] = None
 ):
     """
     Plots 2-panel figure:
@@ -465,9 +487,11 @@ def plot_fv_and_1d_profile(
     # Panel a: f-v spectrum with normalized energy
     col_max = np.max(power_fv, axis=0, keepdims=True)
     global_max = np.max(power_fv)
-    # Mask frequencies where signal is negligible (below 3% of global peak) to avoid amplifying numerical noise
-    valid_cols = (col_max > 0.03 * global_max)
-    norm_fv = np.where(valid_cols, power_fv / (col_max + 1e-12), power_fv / (global_max + 1e-12))
+    pos_cols = col_max[col_max > 0]
+    ref_max = float(np.percentile(pos_cols, 90)) if pos_cols.size > 0 else float(global_max)
+    # Mask frequencies where signal is negligible (below 1% of 90th-percentile peak) to avoid amplifying numerical noise
+    valid_cols = (col_max > 0.01 * ref_max)
+    norm_fv = np.where(valid_cols, power_fv / (col_max + 1e-12), 0.0)
     norm_fv = np.clip(norm_fv, 0.0, 1.0)
 
     extent = [freqs[0], freqs[-1], velocities_kms[0], velocities_kms[-1]]
@@ -480,6 +504,17 @@ def plot_fv_and_1d_profile(
         vmin=0.0,
         vmax=1.0
     )
+    if v_curve_kms is not None:
+        finite_c = np.isfinite(v_curve_kms) & (freqs <= min(60.0, freqs[-1]))
+        if np.any(finite_c):
+            axes[0].plot(
+                freqs[finite_c], v_curve_kms[finite_c],
+                color='white', lw=2.0,
+                path_effects=[pe.withStroke(linewidth=3.4, foreground='black')],
+                label="Curva extraída v(f)"
+            )
+            axes[0].legend(loc='upper right', fontsize=9, framealpha=0.88)
+
     axes[0].set_xlim(0.0, min(60.0, freqs[-1]))
     axes[0].set_ylim(velocities_kms[0], velocities_kms[-1])
     axes[0].set_xlabel("Frequency (Hz)", fontsize=11)
@@ -498,15 +533,35 @@ def plot_fv_and_1d_profile(
 
     # Panel b: 1D Vs profile in depth
     if len(depth_m) > 0 and len(vs_kms) > 0:
-        axes[1].step(vs_kms * 1000.0, depth_m, where='post', color='crimson', lw=2, label="Vs estimado (1D)")
-        axes[1].fill_betweenx(depth_m, 0, vs_kms * 1000.0, step='post', color='crimson', alpha=0.15)
-        axes[1].set_xlim(min(200.0, np.min(vs_kms * 1000.0) * 0.9), max(2200.0, np.max(vs_kms * 1000.0) * 1.1))
-        axes[1].set_ylim(max(depth_m), 0.0)  # Inverted depth axis (0 at top)
+        vs_ms = vs_kms * 1000.0
+        z_max_d = float(np.max(depth_m))
+        z_lo = float(z_min_resolved) if (z_min_resolved is not None and z_min_resolved > 0.0) else 0.0
+        z_hi = float(z_max_resolved) if (z_max_resolved is not None and z_max_resolved < z_max_d) else z_max_d
+        has_extrap = (z_lo > 0.0) or (z_hi < z_max_d - 1e-3)
+
+        if has_extrap:
+            _draw_layered_profile(axes[1], depth_m, vs_ms, z_lo, z_hi, "Vs estimado (1D)", lw=2.2)
+            extrap_labeled = False
+            if z_lo > 0.0:
+                axes[1].axhspan(0.0, z_lo, color='gray', alpha=0.15, label="Zona extrapolada")
+                extrap_labeled = True
+            if z_hi < z_max_d - 1e-3:
+                axes[1].axhspan(z_hi, z_max_d, color='gray', alpha=0.15,
+                                label=None if extrap_labeled else "Zona extrapolada")
+        else:
+            _draw_layered_profile(axes[1], depth_m, vs_ms, 0.0, z_max_d, "Vs estimado (1D)", lw=2.2)
+
+        v_lo, v_hi = float(np.min(vs_ms)), float(np.max(vs_ms))
+        pad = max(120.0, 0.12 * (v_hi - v_lo))
+        x_min = max(0.0, float(np.floor((v_lo - pad) / 100.0) * 100.0))
+        x_max = float(np.ceil((v_hi + pad) / 100.0) * 100.0)
+        axes[1].set_xlim(x_min, x_max)
+        axes[1].set_ylim(z_max_d, 0.0)  # Inverted depth axis (0 at top)
         axes[1].set_xlabel("Vs (m/s)", fontsize=11)
         axes[1].set_ylabel("Profundidad z (m)", fontsize=11)
         axes[1].set_title("b) Modelo 1D regional (0 - 1000 m)", fontsize=11, fontweight='bold', loc='left')
         axes[1].grid(True, linestyle='--', alpha=0.5)
-        axes[1].legend(loc='lower left')
+        axes[1].legend(loc='lower right' if np.mean(vs_ms[depth_m > 0.7 * z_max_d]) < 0.5 * (x_min + x_max) else 'lower left')
     else:
         axes[1].text(0.5, 0.5, "Datos de profundidad insuficientes", ha='center', va='center')
 
@@ -522,7 +577,9 @@ def plot_depth_zoom_vs30(
     vs_kms: np.ndarray,
     vs30_val: float,
     site_class: str,
-    save_path: str = "2_2_c_vs30_depth_zoom.png"
+    save_path: str = "2_2_c_vs30_depth_zoom.png",
+    z_min_resolved: Optional[float] = None,
+    z_max_resolved: Optional[float] = None
 ):
     """
     Plots zoomed 1D shear-wave velocity profile down to 400 m,
@@ -534,33 +591,58 @@ def plot_depth_zoom_vs30(
     z_sub = depth_m[mask400]
     vs_sub = vs_kms[mask400] * 1000.0  # convert to m/s
 
-    ax.step(vs_sub, z_sub, where='post', color='crimson', lw=2.2, label="Perfil Vs (0 - 400 m)")
-    ax.fill_betweenx(z_sub, 0, vs_sub, step='post', color='crimson', alpha=0.15)
+    z_lo = float(z_min_resolved) if (z_min_resolved is not None and z_min_resolved > 0.0) else 0.0
+    z_hi = min(400.0, float(z_max_resolved)) if z_max_resolved is not None else 400.0
+    has_extrap = (z_lo > 0.0) or (z_hi < 399.0)
+
+    if has_extrap:
+        _draw_layered_profile(ax, z_sub, vs_sub, z_lo, z_hi, "Perfil Vs (0 - 400 m)", lw=2.3)
+        extrap_labeled = False
+        if z_lo > 0.0:
+            ax.axhspan(0.0, z_lo, color='gray', alpha=0.15, label="Zona extrapolada")
+            extrap_labeled = True
+        if z_hi < 399.0:
+            ax.axhspan(z_hi, 400.0, color='gray', alpha=0.15,
+                       label=None if extrap_labeled else "Zona extrapolada")
+    else:
+        _draw_layered_profile(ax, z_sub, vs_sub, 0.0, 400.0, "Perfil Vs (0 - 400 m)", lw=2.2)
 
     # 30 m horizontal reference line
     ax.axhline(30.0, color='blue', linestyle='--', lw=2.0, label="Profundidad 30 m (Vs30)")
 
     # Inverted depth axis (0 at top, 400 at bottom)
     ax.set_ylim(400.0, 0.0)
-    ax.set_xlim(min(200.0, np.min(vs_sub) * 0.9), max(1800.0, np.max(vs_sub) * 1.15))
+    v_lo, v_hi = float(np.min(vs_sub)), float(np.max(vs_sub))
+    pad = max(120.0, 0.12 * (v_hi - v_lo))
+    x_min = max(0.0, float(np.floor((v_lo - pad) / 100.0) * 100.0))
+    x_max = float(np.ceil((v_hi + pad) / 100.0) * 100.0)
+    ax.set_xlim(x_min, x_max)
     ax.set_xlabel("Velocidad de onda de corte Vs (m/s)", fontsize=11)
     ax.set_ylabel("Profundidad z (m)", fontsize=11)
     ax.set_title("c) Perfil 1D somero (0 - 400 m) y estimación de Vs30", fontsize=12, fontweight='bold', loc='left')
     ax.grid(True, linestyle='--', alpha=0.5)
 
-    # Text box with Vs30 and Soil Class
+    # Place Vs30 box and legend on whichever side has more open space
+    mid_x = 0.5 * (x_min + x_max)
+    idx_220 = int(np.argmin(np.abs(z_sub - 220.0)))
+    idx_350 = int(np.argmin(np.abs(z_sub - 350.0)))
+    box_on_right = vs_sub[idx_220] < mid_x
+    legend_on_right = vs_sub[idx_350] < mid_x
+
     text_info = f"Vs30 = {vs30_val:.1f} m/s\n{site_class}"
     ax.text(
-        0.95, 0.45, text_info,
+        0.96 if box_on_right else 0.04,
+        0.45,
+        text_info,
         transform=ax.transAxes,
         fontsize=11,
         fontweight='bold',
         va='center',
-        ha='right',
-        bbox=dict(boxstyle='round,pad=0.5', facecolor='aliceblue', edgecolor='blue', alpha=0.9)
+        ha='right' if box_on_right else 'left',
+        bbox=dict(boxstyle='round,pad=0.5', facecolor='aliceblue', edgecolor='blue', alpha=0.92)
     )
 
-    ax.legend(loc='lower left', framealpha=0.9)
+    ax.legend(loc='lower right' if legend_on_right else 'lower left', framealpha=0.92)
     plt.tight_layout()
     plt.savefig(save_path, dpi=200)
     plt.close()
@@ -581,8 +663,10 @@ def plot_fs_spectrum(
 
     col_max = np.max(power_fs, axis=0, keepdims=True)
     global_max = np.max(power_fs)
-    valid_cols = (col_max > 0.03 * global_max)
-    norm_fs = np.where(valid_cols, power_fs / (col_max + 1e-12), power_fs / (global_max + 1e-12))
+    pos_cols = col_max[col_max > 0]
+    ref_max = float(np.percentile(pos_cols, 90)) if pos_cols.size > 0 else float(global_max)
+    valid_cols = (col_max > 0.01 * ref_max)
+    norm_fs = np.where(valid_cols, power_fs / (col_max + 1e-12), 0.0)
     norm_fs = np.clip(norm_fs, 0.0, 1.0)
 
     extent = [freqs[0], freqs[-1], slowness_skm[0], slowness_skm[-1]]
@@ -608,6 +692,120 @@ def plot_fs_spectrum(
     ax.set_title("2.3 Espectros f-s (Lentitud de fase vs frecuencia)", fontsize=12, fontweight='bold')
     fig.colorbar(im, ax=ax, label="Normalized energy")
 
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=200)
+    plt.close()
+    print(f"Saved figure to {save_path}")
+
+
+def plot_wave_energy_partition(
+    sim_stats: dict,
+    real_stats: dict,
+    save_path: str = "4_3_wave_energy_partition.png"
+):
+    """
+    Plots 2-panel summary of wave energy partitioning (emitted, transmitted, reflected):
+    (a) 2D acoustic Poynting energy flux balance across the fault (+ Fresnel reference)
+    (b) Real DAS directional F-K energy split (+x forward/transmitted vs -x reflected)
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(14.0, 5.6))
+
+    # Panel (a): 2D Simulation Poynting Flux
+    ax = axes[0]
+    labels_a = [
+        "Emitida\n(total)",
+        "Incidente\nen falla",
+        "Transmitida\n(s/emitida)",
+        "Reflejada\n(s/emitida)",
+        "Transmitida\n(s/incidente)",
+        "Reflejada\n(s/incidente)",
+    ]
+    vals_a = [
+        float(sim_stats["emitted_pct"]),
+        float(sim_stats["incident_of_emitted_pct"]),
+        float(sim_stats["transmitted_of_emitted_pct"]),
+        float(sim_stats["reflected_of_emitted_pct"]),
+        float(sim_stats["transmitted_of_incident_pct"]),
+        float(sim_stats["reflected_of_incident_pct"]),
+    ]
+    colors_a = ["#4c566a", "#5e81ac", "#2a9d8f", "#e76f51", "#1d7874", "#d62828"]
+    x_a = np.arange(len(labels_a))
+    bars_a = ax.bar(x_a, vals_a, width=0.62, color=colors_a, edgecolor="black", linewidth=0.6)
+    ax.axvline(3.5, color="gray", linestyle="--", linewidth=1.0, alpha=0.8)
+
+    for bar, val in zip(bars_a, vals_a):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            val + 1.8,
+            f"{val:.1f}%",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+            fontweight="bold",
+        )
+
+    crit = sim_stats.get("critical_angle_deg")
+    crit_txt = f" | θc={crit:.1f}°" if crit is not None else ""
+    info_a = (
+        f"Fresnel normal: T={sim_stats['fresnel_transmitted_pct']:.1f}%, "
+        f"R={sim_stats['fresnel_reflected_pct']:.1f}%\n"
+        f"v1={sim_stats['v1_mean_ms']:.0f} m/s, v2={sim_stats['v2_mean_ms']:.0f} m/s{crit_txt}"
+    )
+    ax.text(
+        0.98, 0.96, info_a,
+        transform=ax.transAxes, ha="right", va="top", fontsize=8.5,
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="aliceblue", edgecolor="steelblue", alpha=0.92)
+    )
+    ax.set_xticks(x_a)
+    ax.set_xticklabels(labels_a, fontsize=8.5)
+    ax.set_ylim(0.0, 118.0)
+    ax.set_ylabel("Porcentaje de energía (%)", fontsize=10.5)
+    ax.set_title("a) Simulación 2D acústica (Flujo de Poynting en la falla)", fontsize=11, fontweight="bold", loc="left")
+    ax.grid(axis="y", linestyle="--", alpha=0.4)
+
+    # Panel (b): Real DAS Directional F-K
+    ax_b = axes[1]
+    per_src = real_stats.get("per_source", [])
+    src_labels = [s["source"] for s in per_src] + ["Promedio"]
+    fwd_vals = [float(s["fwd_pct"]) for s in per_src] + [float(real_stats["mean_fwd_pct"])]
+    bwd_vals = [float(s["bwd_pct"]) for s in per_src] + [float(real_stats["mean_bwd_pct"])]
+
+    x_b = np.arange(len(src_labels))
+    w = 0.36
+    bars_fwd = ax_b.bar(x_b - w / 2, fwd_vals, width=w, color="#2a9d8f", edgecolor="black", linewidth=0.6,
+                        label="Directa / Transmitida (+x)")
+    bars_bwd = ax_b.bar(x_b + w / 2, bwd_vals, width=w, color="#e76f51", edgecolor="black", linewidth=0.6,
+                        label="Reflejada / Retrodispersada (-x)")
+
+    for bar, val in zip(bars_fwd, fwd_vals):
+        ax_b.text(bar.get_x() + bar.get_width() / 2.0, val + 1.8, f"{val:.1f}%",
+                  ha="center", va="bottom", fontsize=8.0, fontweight="bold")
+    for bar, val in zip(bars_bwd, bwd_vals):
+        ax_b.text(bar.get_x() + bar.get_width() / 2.0, val + 1.8, f"{val:.1f}%",
+                  ha="center", va="bottom", fontsize=8.0, fontweight="bold")
+
+    if len(x_b) > 1:
+        ax_b.axvline(len(x_b) - 1.5, color="gray", linestyle="--", linewidth=1.0, alpha=0.8)
+
+    info_b = (
+        f"Razón post/pre falla (energía media/canal):\n"
+        f"Transmitida post / Incidente pre = {real_stats['mean_trans_post_over_pre_pct']:.1f}%\n"
+        f"Reflejada pre / Incidente pre = {real_stats['mean_refl_pre_over_pre_pct']:.1f}%"
+    )
+    ax_b.text(
+        0.02, 0.96, info_b,
+        transform=ax_b.transAxes, ha="left", va="top", fontsize=8.3,
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="floralwhite", edgecolor="peru", alpha=0.92)
+    )
+    ax_b.set_xticks(x_b)
+    ax_b.set_xticklabels(src_labels, fontsize=9.0)
+    ax_b.set_ylim(0.0, 118.0)
+    ax_b.set_ylabel("Porcentaje de energía direccional (%)", fontsize=10.5)
+    ax_b.set_title("b) Datos reales DAS (Separación direccional F-K)", fontsize=11, fontweight="bold", loc="left")
+    ax_b.legend(loc="upper right", fontsize=8.5, framealpha=0.92)
+    ax_b.grid(axis="y", linestyle="--", alpha=0.4)
+
+    fig.suptitle("4.3 Cuantificación de ondas emitidas, transmitidas y reflejadas", fontsize=12.5, fontweight="bold")
     plt.tight_layout()
     plt.savefig(save_path, dpi=200)
     plt.close()

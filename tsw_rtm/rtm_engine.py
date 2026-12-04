@@ -148,12 +148,14 @@ class TSWRTMEngine:
             stacked_image[sp_mask] = 0.0
             total_illumination[sp_mask] = 0.0
 
-        # Illumination normalization
-        eps = 1e-4 * np.max(total_illumination) if np.max(total_illumination) > 0 else 1e-12
-        normalized_image = stacked_image / (np.sqrt(total_illumination) + eps)
+        # Illumination normalization (2% water-level on sqrt illumination)
+        sqrt_illum = np.sqrt(np.maximum(total_illumination, 0.0))
+        max_sqrt_illum = float(np.max(sqrt_illum))
+        eps = 0.02 * max_sqrt_illum if max_sqrt_illum > 0 else 1e-12
+        normalized_image = stacked_image / (sqrt_illum + eps)
 
-        # Laplacian filtering to sharpen fault boundary
-        lap_image = apply_laplacian_filter(stacked_image, self.solver.dx, self.solver.dz)
+        # Laplacian filtering on illumination-normalized image to balance left/right blocks
+        lap_image = apply_laplacian_filter(normalized_image, self.solver.dx, self.solver.dz)
         if mute_sponge:
             lap_image[sp_mask] = 0.0
 

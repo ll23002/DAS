@@ -5,7 +5,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.table import WD_TABLE_ALIGNMENT
 
 
-def build_das_guide_docx(output_dir: str, docx_path: str = None, parameters=None) -> str:
+def build_das_guide_docx(output_dir: str, docx_path: str = None, parameters=None, energy_rows=None) -> str:
     """
     Builds a professional, fully styled Word (.docx) document compatible with Google Docs,
     replicating the exact structure of instrucciones.pdf including all generated figures.
@@ -189,26 +189,29 @@ def build_das_guide_docx(output_dir: str, docx_path: str = None, parameters=None
     # 4. Migración RTM
     add_heading_1("4. Migración de ondas en reversa en el tiempo (TSW-RTM):")
 
+    def add_three_col_table(headers, rows):
+        table = doc.add_table(rows=1, cols=3)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        for cell, text in zip(table.rows[0].cells, headers):
+            cell.text = ""
+            run = cell.paragraphs[0].add_run(text)
+            run.bold = True
+            run.font.size = Pt(10)
+        for col1, col2, col3 in rows:
+            cells = table.add_row().cells
+            for cell, text in zip(cells, (col1, col2, col3)):
+                cell.text = ""
+                cell.paragraphs[0].add_run(text).font.size = Pt(10)
+        doc.add_paragraph()
+
     if parameters:
         add_heading_2("Parámetros utilizados")
         add_body(
             "Valores asignados que influyen directamente en el resultado de la migración. "
             "Cambiarlos modifica las imágenes de esta sección."
         )
-        table = doc.add_table(rows=1, cols=3)
-        table.style = "Table Grid"
-        table.alignment = WD_TABLE_ALIGNMENT.CENTER
-        for cell, text in zip(table.rows[0].cells, ("Bloque", "Parámetro", "Valor")):
-            cell.text = ""
-            run = cell.paragraphs[0].add_run(text)
-            run.bold = True
-            run.font.size = Pt(10)
-        for group, name, value in parameters:
-            cells = table.add_row().cells
-            for cell, text in zip(cells, (group, name, value)):
-                cell.text = ""
-                cell.paragraphs[0].add_run(text).font.size = Pt(10)
-        doc.add_paragraph()
+        add_three_col_table(("Bloque", "Parámetro", "Valor"), parameters)
 
     add_heading_2("4.1 Modelos de velocidad de inundación dual (Dual Flood Models)")
     add_body(
@@ -228,12 +231,28 @@ def build_das_guide_docx(output_dir: str, docx_path: str = None, parameters=None
 
     add_heading_2("4.2 Imagen migrada final de la falla tectónica")
     add_body(
-        "Resultado final de la correlación cruzada de tiempo cero y filtrado Laplaciano 2D, enfocado en el plano de la discontinuidad."
+        "Resultado final de la correlación cruzada de tiempo cero y filtrado Laplaciano 2D sobre la imagen normalizada por iluminación, "
+        "enfocado en el plano de la discontinuidad y su propagación hacia el bloque derecho."
     )
     add_image_if_exists(
         "4_das_migrated_fault_image.png",
         width_inches=5.8,
         caption="Figura 4.2: Imagen migrada TSW-RTM superpuesta sobre el modelo de velocidad de referencia."
+    )
+
+    add_heading_2("4.3 Cuantificación de ondas emitidas, transmitidas y reflejadas")
+    add_body(
+        "Cuantificación porcentual de la partición energética en dos dominios complementarios: (a) balance exacto mediante flujo acústico "
+        "de Poynting en la simulación 2D comparando el modelo con falla frente al medio de referencia sin falla (junto con la referencia "
+        "analítica de Fresnel en incidencia normal), y (b) descomposición direccional F-K (+x directa/transmitida vs. -x reflejada) "
+        "sobre las funciones de Green empíricas causales obtenidas de los datos reales DAS."
+    )
+    if energy_rows:
+        add_three_col_table(("Dominio", "Métrica", "Valor"), energy_rows)
+    add_image_if_exists(
+        "4_3_wave_energy_partition.png",
+        width_inches=6.2,
+        caption="Figura 4.3: Cuantificación porcentual de ondas emitidas, transmitidas y reflejadas en la simulación 2D y en los datos reales DAS."
     )
 
     doc.save(docx_path)
