@@ -40,6 +40,8 @@ real:
     celdas_inundacion: 8                  # celdas de margen alrededor de la falla en la inundación
 
   migracion:
+    tipo_solver: ambos                    # acustico, elastico o ambos
+    generar_gif: true                     # true para generar animaciones .gif de las ondas y migración
     paso_tiempo_s: 0.0015                 # paso de tiempo de la simulación (s)
     frecuencia_ricker_hz: 2.0             # frecuencia central de la fuente de simulación (Hz)
     celdas_esponja: 20                    # celdas de borde que absorben las ondas
@@ -47,6 +49,8 @@ real:
 
 sintetico:
   resultados: resultados/sintetico        # carpeta donde se guardan las figuras
+  tipo_solver: ambos                      # acustico, elastico o ambos
+  generar_gif: true                       # true para generar animaciones .gif de las ondas y migración
   paso_tiempo_s: 0.002                    # paso de tiempo de la simulación (s)
   duracion_s: 3.5                         # duración de la simulación (s)
   frecuencia_ricker_hz: 2.5               # frecuencia central de la fuente (Hz)

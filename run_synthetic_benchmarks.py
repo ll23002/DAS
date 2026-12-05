@@ -7,7 +7,12 @@ from tsw_rtm.synthetic_models import create_vertical_fault_model, create_dipping
 from tsw_rtm.velocity_flood import generate_velocity_flood_models
 from tsw_rtm.wave_solver import WaveSolver2D, ricker_wavelet
 from tsw_rtm.rtm_engine import TSWRTMEngine
-from tsw_rtm.visualizer import plot_flood_models, plot_tsw_rtm_image
+from tsw_rtm.visualizer import (
+    plot_flood_models,
+    plot_tsw_rtm_image,
+    plot_tsw_rtm_comparison,
+    save_wavefield_and_rtm_gif,
+)
 
 
 def build_benchmark(caso, malla):
@@ -25,7 +30,6 @@ def run_benchmark_case(benchmark, sint, output_prefix: str, perturb_sed: float =
     dt = sint.paso_tiempo_s
 
     solver = WaveSolver2D(nx=nx, nz=nz, dx=dx, dz=dz, dt=dt, n_sponge=sint.celdas_esponja)
-    engine = TSWRTMEngine(solver)
 
     fault_idx = int(round(benchmark.fault_x_surface / dx))
     flood_models = generate_velocity_flood_models(
@@ -54,50 +58,149 @@ def run_benchmark_case(benchmark, sint, output_prefix: str, perturb_sed: float =
 
     src_ts, _ = ricker_wavelet(f0=sint.frecuencia_ricker_hz, dt=dt, t_length=sint.duracion_s)
 
-    print("Generando registros en el modelo verdadero...")
-    gathers = []
-    t_start = time.time()
-    for six in src_x_indices:
-        rec_data, _ = solver.forward_propagate_acoustic(
-            velocity_model=benchmark.velocity_model,
-            source_ts=src_ts,
-            source_ix=six,
-            source_iz=src_z_idx,
+    tipo_solver = getattr(sint, "tipo_solver", "acustico")
+    generar_gif = bool(getattr(sint, "generar_gif", True))
+    solvers_to_run = ["acustico", "elastico"] if tipo_solver == "ambos" else [tipo_solver]
+    n_gif_frames = 45 if generar_gif else 0
+
+    suffix = ""
+    if perturb_sed != 0 or perturb_rock != 0:
+        suffix = f" (Sed: {perturb_sed:+.0%}, Rock: {perturb_rock:+.0%})"
+
+    rtm_results = {}
+    for stype in solvers_to_run:
+        label_es = "Acústico 2D" if stype == "acustico" else "Elástico P-SV 2D (Levander)"
+        print(f"Generando registros ({label_es}) en el modelo verdadero...")
+        gathers = []
+        t_start = time.time()
+        for six in src_x_indices:
+            if stype == "elastico":
+                rec_data, _ = solver.forward_propagate_elastic(
+                    velocity_model=benchmark.velocity_model,
+                    source_ts=src_ts,
+                    source_ix=int(six),
+                    source_iz=src_z_idx,
+                    receiver_ix=rec_x_indices,
+                    receiver_iz=rec_z_idx,
+                    save_wavefield=False,
+                )
+            else:
+                rec_data, _ = solver.forward_propagate_acoustic(
+                    velocity_model=benchmark.velocity_model,
+                    source_ts=src_ts,
+                    source_ix=int(six),
+                    source_iz=src_z_idx,
+                    receiver_ix=rec_x_indices,
+                    receiver_iz=rec_z_idx,
+                    save_wavefield=False,
+                )
+            gathers.append(rec_data)
+        print(f"Simulación {stype} completada en {time.time() - t_start:.1f} s")
+
+        print(f"Ejecutando migración TSW-RTM ({label_es})...")
+        t_rtm = time.time()
+        engine = TSWRTMEngine(solver, solver_type=stype)
+        rtm_res = engine.migrate_multiple_shots(
+            flood_models=flood_models,
+            source_waveforms=[src_ts] * len(src_x_indices),
+            source_coords_ix=[int(x) for x in src_x_indices],
+            source_coords_iz=[src_z_idx] * len(src_x_indices),
+            receiver_gathers=gathers,
             receiver_ix=rec_x_indices,
             receiver_iz=rec_z_idx,
-            save_wavefield=False
+            snapshot_interval=sint.intervalo_instantaneas,
+            mute_sponge=True,
+            record_buildup_frames=n_gif_frames,
         )
-        gathers.append(rec_data)
-    print(f"Simulación completada en {time.time() - t_start:.1f} s")
+        print(f"Migración {stype} completada en {time.time() - t_rtm:.1f} s")
+        rtm_results[stype] = rtm_res
 
-    print("Ejecutando migración TSW-RTM...")
-    t_rtm = time.time()
-    rtm_res = engine.migrate_multiple_shots(
-        flood_models=flood_models,
-        source_waveforms=[src_ts] * len(src_x_indices),
-        source_coords_ix=list(src_x_indices),
-        source_coords_iz=[src_z_idx] * len(src_x_indices),
-        receiver_gathers=gathers,
-        receiver_ix=rec_x_indices,
-        receiver_iz=rec_z_idx,
-        snapshot_interval=sint.intervalo_instantaneas,
-        mute_sponge=True
-    )
-    print(f"Migración completada en {time.time() - t_rtm:.1f} s")
+        title = f"TSW-RTM: {benchmark.name} [{label_es}]{suffix}"
+        plot_tsw_rtm_image(
+            image=rtm_res.laplacian_image,
+            true_vel=benchmark.velocity_model,
+            fault_mask=benchmark.fault_mask,
+            dx=dx,
+            dz=dz,
+            title=title,
+            save_path=f"{output_prefix}_migrated_image_{stype}.png",
+        )
+        if stype == solvers_to_run[0]:
+            plot_tsw_rtm_image(
+                image=rtm_res.laplacian_image,
+                true_vel=benchmark.velocity_model,
+                fault_mask=benchmark.fault_mask,
+                dx=dx,
+                dz=dz,
+                title=f"TSW-RTM: {benchmark.name}{suffix}",
+                save_path=f"{output_prefix}_migrated_image.png",
+            )
 
-    title = f"TSW-RTM: {benchmark.name}"
-    if perturb_sed != 0 or perturb_rock != 0:
-        title += f" (Sed: {perturb_sed:+.0%}, Rock: {perturb_rock:+.0%})"
+        if generar_gif:
+            probe_six = int(src_x_indices[-1])
+            probe_rec = np.array([probe_six], dtype=int)
+            if stype == "elastico":
+                _, wf_snaps = solver.forward_propagate_elastic(
+                    velocity_model=benchmark.velocity_model,
+                    source_ts=src_ts,
+                    source_ix=probe_six,
+                    source_iz=src_z_idx,
+                    receiver_ix=probe_rec,
+                    receiver_iz=rec_z_idx,
+                    save_wavefield=True,
+                    snapshot_interval=sint.intervalo_instantaneas,
+                )
+            else:
+                _, wf_snaps = solver.forward_propagate_acoustic(
+                    velocity_model=benchmark.velocity_model,
+                    source_ts=src_ts,
+                    source_ix=probe_six,
+                    source_iz=src_z_idx,
+                    receiver_ix=probe_rec,
+                    receiver_iz=rec_z_idx,
+                    save_wavefield=True,
+                    snapshot_interval=sint.intervalo_instantaneas,
+                )
+            if wf_snaps is not None and len(wf_snaps) > 0:
+                if rtm_res.buildup_times is not None:
+                    cap_idx = np.clip(
+                        np.round(rtm_res.buildup_times / (sint.intervalo_instantaneas * dt)).astype(int),
+                        0, len(wf_snaps) - 1,
+                    )
+                    wave_frames = wf_snaps[cap_idx]
+                    wave_times = rtm_res.buildup_times
+                else:
+                    sel = np.unique(np.linspace(0, len(wf_snaps) - 1, min(45, len(wf_snaps)), dtype=int))
+                    wave_frames = wf_snaps[sel]
+                    wave_times = sel * sint.intervalo_instantaneas * dt
+                save_wavefield_and_rtm_gif(
+                    wave_frames=wave_frames,
+                    wave_times=wave_times,
+                    true_vel=benchmark.velocity_model,
+                    fault_mask=benchmark.fault_mask,
+                    dx=dx,
+                    dz=dz,
+                    source_ix=probe_six,
+                    source_iz=src_z_idx,
+                    save_path=f"{output_prefix}_migrated_image_{stype}.gif",
+                    solver_label=f"{benchmark.name} | {label_es}",
+                    fault_label="True Fault Plane",
+                    rtm_buildup_frames=rtm_res.buildup_frames,
+                    fps=10,
+                )
 
-    plot_tsw_rtm_image(
-        image=rtm_res.laplacian_image,
-        true_vel=benchmark.velocity_model,
-        fault_mask=benchmark.fault_mask,
-        dx=dx,
-        dz=dz,
-        title=title,
-        save_path=f"{output_prefix}_migrated_image.png"
-    )
+    if tipo_solver == "ambos" and "acustico" in rtm_results and "elastico" in rtm_results:
+        plot_tsw_rtm_comparison(
+            image_acoustic=rtm_results["acustico"].laplacian_image,
+            image_elastic=rtm_results["elastico"].laplacian_image,
+            true_vel=benchmark.velocity_model,
+            fault_mask=benchmark.fault_mask,
+            dx=dx,
+            dz=dz,
+            title_prefix=f"TSW-RTM: {benchmark.name}{suffix}",
+            save_path=f"{output_prefix}_migrated_comparison.png",
+            fault_label="True Fault Plane",
+        )
 
 
 def run_synthetic(cfg):

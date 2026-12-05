@@ -86,6 +86,13 @@ def _validate_real(real: dict):
     mig = _require(real, "migracion", p, dict)
     _positive(mig, ["paso_tiempo_s", "frecuencia_ricker_hz", "celdas_esponja", "intervalo_instantaneas"],
               p + "migracion.")
+    mig.setdefault("tipo_solver", "acustico")
+    tipo = _require(mig, "tipo_solver", p + "migracion.", str).strip().lower()
+    if tipo not in ("acustico", "elastico", "ambos"):
+        raise ConfigError("'real.migracion.tipo_solver' debe ser 'acustico', 'elastico' o 'ambos'")
+    mig["tipo_solver"] = tipo
+    mig.setdefault("generar_gif", True)
+    _require(mig, "generar_gif", p + "migracion.", bool)
 
 
 def _validate_sintetico(sint: dict):
@@ -93,6 +100,13 @@ def _validate_sintetico(sint: dict):
     _require(sint, "resultados", p, str)
     _positive(sint, ["paso_tiempo_s", "duracion_s", "frecuencia_ricker_hz", "celdas_esponja",
                      "celdas_inundacion", "num_fuentes", "num_receptores", "intervalo_instantaneas"], p)
+    sint.setdefault("tipo_solver", "acustico")
+    tipo = _require(sint, "tipo_solver", p, str).strip().lower()
+    if tipo not in ("acustico", "elastico", "ambos"):
+        raise ConfigError("'sintetico.tipo_solver' debe ser 'acustico', 'elastico' o 'ambos'")
+    sint["tipo_solver"] = tipo
+    sint.setdefault("generar_gif", True)
+    _require(sint, "generar_gif", p, bool)
     malla = _require(sint, "malla", p, dict)
     _positive(malla, ["celdas_x", "celdas_z", "paso_x_m", "paso_z_m"], p + "malla.")
 

@@ -11,9 +11,11 @@ Generates:
 
 import matplotlib
 matplotlib.use('Agg')  # Headless backend
+from matplotlib.colors import LinearSegmentedColormap
 import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
+from PIL import Image
 from typing import List, Optional, Sequence
 
 
@@ -810,3 +812,168 @@ def plot_wave_energy_partition(
     plt.savefig(save_path, dpi=200)
     plt.close()
     print(f"Saved figure to {save_path}")
+
+
+def plot_tsw_rtm_comparison(
+    image_acoustic: np.ndarray,
+    image_elastic: np.ndarray,
+    true_vel: np.ndarray,
+    fault_mask: np.ndarray,
+    dx: float,
+    dz: float,
+    title_prefix: str = "TSW-RTM Fault Image",
+    save_path: str = "tsw_rtm_comparison.png",
+    fault_label: str = "Falla supuesta"
+):
+    """Plots Acoustic 2D (top) vs Elastic P-SV (bottom) TSW-RTM images side by side vertically."""
+    nz, nx = image_acoustic.shape
+    extent = [0.0, nx * dx / 1000.0, nz * dz / 1000.0, 0.0]
+    fault_z, fault_x = np.where(fault_mask)
+
+    fig, axes = plt.subplots(2, 1, figsize=(10.5, 8.2), sharex=True, sharey=True)
+    panels = [
+        (axes[0], image_acoustic, f"{title_prefix} — Acústico 2D"),
+        (axes[1], image_elastic, f"{title_prefix} — Elástico P-SV 2D (Levander)"),
+    ]
+
+    im_bg = None
+    for ax, img, panel_title in panels:
+        im_bg = ax.imshow(true_vel, aspect='auto', cmap='viridis', extent=extent, alpha=0.45)
+        vmax = float(np.percentile(np.abs(img), 99.5)) or 1.0
+        ax.imshow(img, aspect='auto', cmap='gray', extent=extent, vmin=-vmax, vmax=vmax, alpha=0.75)
+        if len(fault_x) > 0:
+            ax.scatter(fault_x * dx / 1000.0, fault_z * dz / 1000.0, color='red', s=3, label=fault_label, alpha=0.65)
+        ax.set_title(panel_title, fontsize=11.5, fontweight='bold', loc='left')
+        ax.set_ylabel("Depth (km)", fontsize=10.5)
+        ax.legend(loc='upper right', fontsize=9.0, framealpha=0.9)
+
+    axes[1].set_xlabel("Distance (km)", fontsize=10.5)
+    fig.subplots_adjust(left=0.09, right=0.96, top=0.93, bottom=0.14, hspace=0.20)
+    cbar_ax = fig.add_axes([0.22, 0.055, 0.56, 0.025])
+    cbar = fig.colorbar(im_bg, cax=cbar_ax, orientation='horizontal')
+    cbar.set_label('Background Velocity Vs (m/s)', fontsize=10.0)
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
+    print(f"Saved figure to {save_path}")
+
+
+def _wavefront_transparent_rdbu():
+    """Creates a symmetric blue-white-red colormap that is transparent near zero amplitude."""
+    colors = [
+        (0.0, (0.05, 0.22, 0.72, 0.92)),
+        (0.32, (0.20, 0.55, 0.95, 0.65)),
+        (0.50, (1.00, 1.00, 1.00, 0.00)),
+        (0.68, (0.95, 0.32, 0.20, 0.65)),
+        (1.0, (0.68, 0.02, 0.12, 0.92)),
+    ]
+    return LinearSegmentedColormap.from_list("wavefront_rdbu", colors)
+
+
+def save_wavefield_and_rtm_gif(
+    wave_frames: np.ndarray,
+    wave_times: np.ndarray,
+    true_vel: np.ndarray,
+    fault_mask: np.ndarray,
+    dx: float,
+    dz: float,
+    source_ix: int,
+    source_iz: int,
+    save_path: str,
+    solver_label: str,
+    fault_label: str = "Falla supuesta",
+    source_label: str = "Fuente virtual",
+    rtm_buildup_frames: Optional[np.ndarray] = None,
+    fps: int = 10,
+):
+    """
+    Renders an animated GIF showing:
+      (a) Real-time 2D wave propagation across the fault block model
+      (b) Progressive TSW-RTM migrated image buildup (if rtm_buildup_frames is given)
+    """
+    nz, nx = true_vel.shape
+    extent = [0.0, nx * dx / 1000.0, nz * dz / 1000.0, 0.0]
+    fault_z, fault_x = np.where(fault_mask)
+    has_rtm = rtm_buildup_frames is not None and len(rtm_buildup_frames) == len(wave_frames)
+
+    n_rows = 2 if has_rtm else 1
+    fig_h = 7.1 if has_rtm else 4.3
+    fig, axes = plt.subplots(n_rows, 1, figsize=(9.2, fig_h), dpi=95, squeeze=False)
+    axes_list = [axes[r, 0] for r in range(n_rows)]
+
+    # Robust scale using post-injection wave propagation
+    late_start = min(len(wave_frames) - 1, max(1, len(wave_frames) // 7))
+    w_vmax = float(np.percentile(np.abs(wave_frames[late_start:]), 99.3))
+    if w_vmax <= 0.0:
+        w_vmax = float(np.max(np.abs(wave_frames))) or 1.0
+
+    wf_cmap = _wavefront_transparent_rdbu()
+
+    # Top panel: propagating wavefield on velocity model
+    ax_w = axes_list[0]
+    im_bg = ax_w.imshow(true_vel, aspect='auto', cmap='viridis', extent=extent, alpha=0.55)
+    im_wave = ax_w.imshow(
+        wave_frames[0], aspect='auto', cmap=wf_cmap, extent=extent,
+        vmin=-w_vmax, vmax=w_vmax, interpolation='bilinear'
+    )
+    if len(fault_x) > 0:
+        ax_w.scatter(fault_x * dx / 1000.0, fault_z * dz / 1000.0, color='red', s=2.5, label=fault_label, alpha=0.8)
+    ax_w.scatter([source_ix * dx / 1000.0], [source_iz * dz / 1000.0],
+                 color='gold', edgecolor='black', marker='*', s=95, zorder=5, label=source_label)
+    ax_w.set_title(f"a) Propagación de ondas 2D — {solver_label}", fontsize=10.5, fontweight='bold', loc='left')
+    ax_w.set_ylabel("Depth (km)", fontsize=9.5)
+    ax_w.legend(loc='upper right', fontsize=8.0, framealpha=0.88)
+    time_txt = ax_w.text(
+        0.015, 0.90, f"t = {float(wave_times[0]):.2f} s", transform=ax_w.transAxes,
+        fontsize=9.5, fontweight='bold', color='black',
+        bbox=dict(boxstyle='round,pad=0.25', facecolor='white', edgecolor='gray', alpha=0.88)
+    )
+
+    # Bottom panel: progressive RTM fault buildup
+    im_rtm = None
+    if has_rtm:
+        ax_r = axes_list[1]
+        ax_r.imshow(true_vel, aspect='auto', cmap='viridis', extent=extent, alpha=0.45)
+        rtm_vmax = float(np.percentile(np.abs(rtm_buildup_frames[-1]), 99.5)) or 1.0
+        im_rtm = ax_r.imshow(
+            rtm_buildup_frames[0], aspect='auto', cmap='gray', extent=extent,
+            vmin=-rtm_vmax, vmax=rtm_vmax, alpha=0.75
+        )
+        if len(fault_x) > 0:
+            ax_r.scatter(fault_x * dx / 1000.0, fault_z * dz / 1000.0, color='red', s=2.5, alpha=0.65)
+        ax_r.set_title(f"b) Formación progresiva de imagen TSW-RTM — {solver_label}", fontsize=10.5, fontweight='bold', loc='left')
+        ax_r.set_ylabel("Depth (km)", fontsize=9.5)
+        ax_r.set_xlabel("Distance (km)", fontsize=9.5)
+    else:
+        ax_w.set_xlabel("Distance (km)", fontsize=9.5)
+
+    fig.subplots_adjust(left=0.09, right=0.97, top=0.93, bottom=0.16 if has_rtm else 0.24, hspace=0.28)
+    cbar_ax = fig.add_axes([0.24, 0.065 if has_rtm else 0.09, 0.52, 0.024])
+    cbar = fig.colorbar(im_bg, cax=cbar_ax, orientation='horizontal')
+    cbar.set_label('Velocity (m/s)', fontsize=9.0)
+
+    pil_frames = []
+    for i in range(len(wave_frames)):
+        im_wave.set_data(wave_frames[i])
+        time_txt.set_text(f"t = {float(wave_times[i]):.2f} s")
+        if im_rtm is not None:
+            im_rtm.set_data(rtm_buildup_frames[i])
+        fig.canvas.draw()
+        rgba = np.asarray(fig.canvas.buffer_rgba())
+        pil_frames.append(Image.fromarray(rgba[..., :3].copy()).quantize(colors=128))
+
+    plt.close(fig)
+
+    frame_ms = max(40, int(round(1000.0 / fps)))
+    durations = [frame_ms] * len(pil_frames)
+    if durations:
+        durations[-1] = 1200  # Pause on final completed frame
+
+    pil_frames[0].save(
+        save_path,
+        save_all=True,
+        append_images=pil_frames[1:],
+        duration=durations,
+        loop=0,
+        optimize=False,
+    )
+    print(f"Saved animated GIF to {save_path} ({len(pil_frames)} frames)")

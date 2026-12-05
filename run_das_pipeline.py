@@ -45,6 +45,8 @@ from tsw_rtm.visualizer import (
     plot_virtual_shot_gather,
     plot_flood_models,
     plot_tsw_rtm_image,
+    plot_tsw_rtm_comparison,
+    save_wavefield_and_rtm_gif,
     plot_fk_spectra,
     plot_fk_spectra_batches,
     plot_ccf_and_green,
@@ -428,12 +430,16 @@ def run_pipeline(cfg):
     mig = real.migracion
     dt_sim = mig.paso_tiempo_s
     sim_nt = int(round(max_lag_s / dt_sim))
+    tipo_solver = getattr(mig, "tipo_solver", "acustico")
+    generar_gif = bool(getattr(mig, "generar_gif", True))
+    solvers_to_run = ["acustico", "elastico"] if tipo_solver == "ambos" else [tipo_solver]
 
     solver = WaveSolver2D(nx=nx, nz=nz, dx=dx_sim, dz=dz_sim, dt=dt_sim, n_sponge=mig.celdas_esponja)
     _, cfl_msg = solver.check_stability(float(base_vel.max()), float(base_vel.min()), fmax)
-    print(f"Estabilidad numérica: {cfl_msg}")
-
-    engine = TSWRTMEngine(solver)
+    print(f"Estabilidad numérica (acústico): {cfl_msg}")
+    if "elastico" in solvers_to_run:
+        _, cfl_el_msg = solver.check_stability_elastic(float(base_vel.max()), float(base_vel.min()), fmax)
+        print(f"Estabilidad numérica (elástico): {cfl_el_msg}")
 
     src_sim_ix = [int(round(s / 2)) for s in v_src_local_indices]
     rec_sim_ix = np.array([int(round(r / 2)) for r in rec_local_indices], dtype=int)
@@ -446,37 +452,131 @@ def run_pipeline(cfg):
 
     src_wave, _ = ricker_wavelet(f0=mig.frecuencia_ricker_hz, dt=dt_sim, t_length=max_lag_s)
     source_waveforms = [src_wave] * len(src_sim_ix)
+    probe_src_ix = max(mig.celdas_esponja + 14, min(fault_x_idx - 16, src_sim_ix[-1]))
+    n_gif_frames = 55 if generar_gif else 0
 
-    print("Ejecutando migración TSW-RTM...")
-    t_rtm_start = time.time()
-    rtm_res = engine.migrate_multiple_shots(
-        flood_models=flood_models,
-        source_waveforms=source_waveforms,
-        source_coords_ix=src_sim_ix,
-        source_coords_iz=src_sim_iz,
-        receiver_gathers=resampled_gathers,
-        receiver_ix=rec_sim_ix,
-        receiver_iz=2,
-        snapshot_interval=mig.intervalo_instantaneas,
-        mute_sponge=True
-    )
-    print(f"Migración completada en {time.time() - t_rtm_start:.1f} s")
+    rtm_results = {}
+    for stype in solvers_to_run:
+        label_es = "Acústico 2D" if stype == "acustico" else "Elástico P-SV 2D (Levander)"
+        print(f"Ejecutando migración TSW-RTM ({label_es})...")
+        t_rtm_start = time.time()
+        engine = TSWRTMEngine(solver, solver_type=stype)
+        rtm_res = engine.migrate_multiple_shots(
+            flood_models=flood_models,
+            source_waveforms=source_waveforms,
+            source_coords_ix=src_sim_ix,
+            source_coords_iz=src_sim_iz,
+            receiver_gathers=resampled_gathers,
+            receiver_ix=rec_sim_ix,
+            receiver_iz=2,
+            snapshot_interval=mig.intervalo_instantaneas,
+            mute_sponge=True,
+            record_buildup_frames=n_gif_frames
+        )
+        print(f"Migración {stype} completada en {time.time() - t_rtm_start:.1f} s")
+        rtm_results[stype] = rtm_res
 
-    plot_tsw_rtm_image(
-        image=rtm_res.laplacian_image,
-        true_vel=base_vel,
-        fault_mask=fault_mask,
-        dx=dx_sim,
-        dz=dz_sim,
-        title=f"TSW-RTM Fault Image from DAS Ambient Noise ({n_files_done} files stacked)",
-        save_path=f"{output_dir}/4_das_migrated_fault_image.png",
-        fault_label="Falla supuesta"
-    )
-    save_matrix_csv(f"{output_dir}/csv/4_migrated_fault_image.csv", rtm_res.laplacian_image,
-                    np.arange(nz) * dz_sim / 1000.0, np.arange(nx) * dx_sim / 1000.0, "depth_km", "distance_km")
+        fig_path_s = f"{output_dir}/4_das_migrated_fault_image_{stype}.png"
+        csv_path_s = f"{output_dir}/csv/4_migrated_fault_image_{stype}.csv"
+        plot_tsw_rtm_image(
+            image=rtm_res.laplacian_image,
+            true_vel=base_vel,
+            fault_mask=fault_mask,
+            dx=dx_sim,
+            dz=dz_sim,
+            title=f"TSW-RTM Fault Image ({label_es}, {n_files_done} files stacked)",
+            save_path=fig_path_s,
+            fault_label="Falla supuesta"
+        )
+        save_matrix_csv(csv_path_s, rtm_res.laplacian_image,
+                        np.arange(nz) * dz_sim / 1000.0, np.arange(nx) * dx_sim / 1000.0, "depth_km", "distance_km")
+
+        if stype == solvers_to_run[0]:
+            plot_tsw_rtm_image(
+                image=rtm_res.laplacian_image,
+                true_vel=base_vel,
+                fault_mask=fault_mask,
+                dx=dx_sim,
+                dz=dz_sim,
+                title=f"TSW-RTM Fault Image from DAS Ambient Noise ({n_files_done} files stacked)",
+                save_path=f"{output_dir}/4_das_migrated_fault_image.png",
+                fault_label="Falla supuesta"
+            )
+            save_matrix_csv(f"{output_dir}/csv/4_migrated_fault_image.csv", rtm_res.laplacian_image,
+                            np.arange(nz) * dz_sim / 1000.0, np.arange(nx) * dx_sim / 1000.0, "depth_km", "distance_km")
+
+        if generar_gif:
+            max_gif_dist = 0.45 * max_lag_s * vm.sedimento_velocidad_ms
+            gif_src_ix = probe_src_ix
+            if (fault_x_idx - probe_src_ix) * dx_sim > max_gif_dist:
+                gif_src_ix = max(mig.celdas_esponja + 14, min(fault_x_idx - 20, fault_x_idx - int(round(max_gif_dist / dx_sim))))
+            gif_src_label = "Fuente virtual" if gif_src_ix == probe_src_ix else "Fuente de propagación"
+            probe_rec = np.array([gif_src_ix], dtype=int)
+            if stype == "elastico":
+                _, wf_snaps = solver.forward_propagate_elastic(
+                    velocity_model=base_vel,
+                    source_ts=src_wave,
+                    source_ix=gif_src_ix,
+                    source_iz=2,
+                    receiver_ix=probe_rec,
+                    receiver_iz=2,
+                    save_wavefield=True,
+                    snapshot_interval=mig.intervalo_instantaneas,
+                )
+            else:
+                _, wf_snaps = solver.forward_propagate_acoustic(
+                    velocity_model=base_vel,
+                    source_ts=src_wave,
+                    source_ix=gif_src_ix,
+                    source_iz=2,
+                    receiver_ix=probe_rec,
+                    receiver_iz=2,
+                    save_wavefield=True,
+                    snapshot_interval=mig.intervalo_instantaneas,
+                )
+            if wf_snaps is not None and len(wf_snaps) > 0:
+                if rtm_res.buildup_times is not None:
+                    cap_idx = np.clip(
+                        np.round(rtm_res.buildup_times / (mig.intervalo_instantaneas * dt_sim)).astype(int),
+                        0, len(wf_snaps) - 1
+                    )
+                    wave_frames = wf_snaps[cap_idx]
+                    wave_times = rtm_res.buildup_times
+                else:
+                    sel = np.unique(np.linspace(0, len(wf_snaps) - 1, min(55, len(wf_snaps)), dtype=int))
+                    wave_frames = wf_snaps[sel]
+                    wave_times = sel * mig.intervalo_instantaneas * dt_sim
+                save_wavefield_and_rtm_gif(
+                    wave_frames=wave_frames,
+                    wave_times=wave_times,
+                    true_vel=base_vel,
+                    fault_mask=fault_mask,
+                    dx=dx_sim,
+                    dz=dz_sim,
+                    source_ix=gif_src_ix,
+                    source_iz=2,
+                    save_path=f"{output_dir}/4_das_migrated_fault_image_{stype}.gif",
+                    solver_label=label_es,
+                    fault_label="Falla supuesta",
+                    source_label=gif_src_label,
+                    rtm_buildup_frames=rtm_res.buildup_frames,
+                    fps=10,
+                )
+
+    if tipo_solver == "ambos" and "acustico" in rtm_results and "elastico" in rtm_results:
+        plot_tsw_rtm_comparison(
+            image_acoustic=rtm_results["acustico"].laplacian_image,
+            image_elastic=rtm_results["elastico"].laplacian_image,
+            true_vel=base_vel,
+            fault_mask=fault_mask,
+            dx=dx_sim,
+            dz=dz_sim,
+            title_prefix=f"TSW-RTM ({n_files_done} files)",
+            save_path=f"{output_dir}/4_das_migrated_fault_comparison.png",
+            fault_label="Falla supuesta",
+        )
 
     print("Cuantificando porcentajes de ondas emitidas, transmitidas y reflejadas...")
-    probe_src_ix = max(mig.celdas_esponja + 14, min(fault_x_idx - 16, src_sim_ix[-1]))
     ref_vel = flood_models.sediment_flood if vm.sedimento_a_la_izquierda else flood_models.rock_flood
     sim_energy = quantify_2d_wave_energy_partition(
         solver=solver,
@@ -532,6 +632,7 @@ def run_pipeline(cfg):
         ("Modelo de velocidad", "Tamaño de la malla", f"{nx} x {nz} celdas de {dx_sim:.2f} m x {dz_sim:g} m"),
         ("Modelo de velocidad", "Profundidad del modelo", f"{nz * dz_sim / 1000.0:g} km"),
         ("Modelo de velocidad", "Margen de inundación lateral", f"{vm.celdas_inundacion} celdas"),
+        ("Migración", "Motor de propagación de ondas", f"{tipo_solver}"),
         ("Migración", "Paso de tiempo de la simulación", f"{mig.paso_tiempo_s:g} s"),
         ("Migración", "Frecuencia central de la fuente (Ricker)", f"{mig.frecuencia_ricker_hz:g} Hz"),
         ("Migración", "Duración simulada", f"{max_lag_s:g} s"),

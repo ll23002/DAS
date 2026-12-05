@@ -113,37 +113,41 @@ void elastic_2d_step(
     float idx = 1.0f / dx;
     float idz = 1.0f / dz;
 
-    // 4th order staggered difference coefficients
+    // 4th order staggered difference coefficients (Levander, 1988)
     float c1 = 9.0f / 8.0f;
     float c2 = -1.0f / 24.0f;
 
-    // --- 1. Update velocities from stress derivatives ---
-    int z_start_v = free_surface_top ? 1 : 2;
+    // Free surface located at iz = 2 (rows 0, 1 are antisymmetric ghost rows)
+    if (free_surface_top && nz >= 5) {
+        #pragma omp parallel for schedule(static)
+        for (int ix = 0; ix < nx; ix++) {
+            szz[2 * nx + ix] = 0.0f;
+            szz[1 * nx + ix] = -szz[3 * nx + ix];
+            szz[0 * nx + ix] = -szz[4 * nx + ix];
+            sxz[1 * nx + ix] = -sxz[2 * nx + ix];
+            sxz[0 * nx + ix] = -sxz[3 * nx + ix];
+        }
+    }
 
+    // --- 1. Update velocities from stress derivatives ---
     #pragma omp parallel for schedule(static)
-    for (int iz = z_start_v; iz < nz - 2; iz++) {
+    for (int iz = 2; iz < nz - 2; iz++) {
         int row = iz * nx;
         for (int ix = 2; ix < nx - 2; ix++) {
             int idx_cell = row + ix;
 
-            // d(sxx)/dx at (ix + 0.5, iz)
+            // d(sxx)/dx and d(sxz)/dz at (ix + 0.5, iz)
             float dsxx_dx = (c1 * (sxx[idx_cell + 1] - sxx[idx_cell]) +
                              c2 * (sxx[idx_cell + 2] - sxx[idx_cell - 1])) * idx;
-
-            // d(sxz)/dz at (ix + 0.5, iz)
             float dsxz_dz = (c1 * (sxz[idx_cell] - sxz[idx_cell - nx]) +
                              c2 * (sxz[idx_cell + nx] - sxz[idx_cell - 2 * nx])) * idz;
-
             vx[idx_cell] += dt * buo_x[idx_cell] * (dsxx_dx + dsxz_dz);
 
-            // d(sxz)/dx at (ix, iz + 0.5)
+            // d(sxz)/dx and d(szz)/dz at (ix, iz + 0.5)
             float dsxz_dx = (c1 * (sxz[idx_cell] - sxz[idx_cell - 1]) +
                              c2 * (sxz[idx_cell + 1] - sxz[idx_cell - 2])) * idx;
-
-            // d(szz)/dz at (ix, iz + 0.5)
             float dszz_dz = (c1 * (szz[idx_cell + nx] - szz[idx_cell]) +
                              c2 * (szz[idx_cell + 2 * nx] - szz[idx_cell - nx])) * idz;
-
             vz[idx_cell] += dt * buo_z[idx_cell] * (dsxz_dx + dszz_dz);
 
             if (sponge) {
@@ -154,9 +158,44 @@ void elastic_2d_step(
         }
     }
 
-    // --- 2. Update stresses from velocity derivatives ---
+    // --- 2a. Update stresses right at free surface (iz = 2) ---
+    if (free_surface_top && nz >= 5) {
+        int row2 = 2 * nx;
+        #pragma omp parallel for schedule(static)
+        for (int ix = 2; ix < nx - 2; ix++) {
+            int idx_cell = row2 + ix;
+            float dvx_dx = (c1 * (vx[idx_cell] - vx[idx_cell - 1]) +
+                            c2 * (vx[idx_cell + 1] - vx[idx_cell - 2])) * idx;
+            float lam = lambda[idx_cell];
+            float m = mu[idx_cell];
+            sxx[idx_cell] += dt * (4.0f * m * (lam + m) / (lam + 2.0f * m + 1e-8f)) * dvx_dx;
+            szz[idx_cell] = 0.0f;
+
+            // sxz at (ix + 0.5, 2.5): 4th order in x, 2nd order in z avoiding ghost vx
+            float dvz_dx = (c1 * (vz[idx_cell + 1] - vz[idx_cell]) +
+                            c2 * (vz[idx_cell + 2] - vz[idx_cell - 1])) * idx;
+            float dvx_dz = (vx[idx_cell + nx] - vx[idx_cell]) * idz;
+
+            float m00 = mu[idx_cell];
+            float m10 = mu[idx_cell + 1];
+            float m01 = mu[idx_cell + nx];
+            float m11 = mu[idx_cell + nx + 1];
+            float mu_xz = 4.0f / (1.0f / (m00 + 1e-6f) + 1.0f / (m10 + 1e-6f) +
+                                  1.0f / (m01 + 1e-6f) + 1.0f / (m11 + 1e-6f));
+            sxz[idx_cell] += dt * mu_xz * (dvz_dx + dvx_dz);
+
+            if (sponge) {
+                float sp = sponge[idx_cell];
+                sxx[idx_cell] *= sp;
+                sxz[idx_cell] *= sp;
+            }
+        }
+    }
+
+    // --- 2b. Update interior stresses ---
+    int z_start_s = free_surface_top ? 3 : 2;
     #pragma omp parallel for schedule(static)
-    for (int iz = z_start_v; iz < nz - 2; iz++) {
+    for (int iz = z_start_s; iz < nz - 2; iz++) {
         int row = iz * nx;
         for (int ix = 2; ix < nx - 2; ix++) {
             int idx_cell = row + ix;
@@ -166,8 +205,13 @@ void elastic_2d_step(
                             c2 * (vx[idx_cell + 1] - vx[idx_cell - 2])) * idx;
 
             // dvz/dz at (ix, iz)
-            float dvz_dz = (c1 * (vz[idx_cell] - vz[idx_cell - nx]) +
-                            c2 * (vz[idx_cell + nx] - vz[idx_cell - 2 * nx])) * idz;
+            float dvz_dz;
+            if (free_surface_top && iz == 3) {
+                dvz_dz = (vz[idx_cell] - vz[idx_cell - nx]) * idz;
+            } else {
+                dvz_dz = (c1 * (vz[idx_cell] - vz[idx_cell - nx]) +
+                          c2 * (vz[idx_cell + nx] - vz[idx_cell - 2 * nx])) * idz;
+            }
 
             float lam = lambda[idx_cell];
             float m = mu[idx_cell];
@@ -175,37 +219,25 @@ void elastic_2d_step(
             sxx[idx_cell] += dt * ((lam + 2.0f * m) * dvx_dx + lam * dvz_dz);
             szz[idx_cell] += dt * (lam * dvx_dx + (lam + 2.0f * m) * dvz_dz);
 
-            // dvz/dx at (ix + 0.5, iz + 0.5)
+            // dvz/dx and dvx/dz at (ix + 0.5, iz + 0.5)
             float dvz_dx = (c1 * (vz[idx_cell + 1] - vz[idx_cell]) +
                             c2 * (vz[idx_cell + 2] - vz[idx_cell - 1])) * idx;
-
-            // dvx/dz at (ix + 0.5, iz + 0.5)
             float dvx_dz = (c1 * (vx[idx_cell + nx] - vx[idx_cell]) +
                             c2 * (vx[idx_cell + 2 * nx] - vx[idx_cell - nx])) * idz;
 
-            sxz[idx_cell] += dt * m * (dvz_dx + dvx_dz);
+            float m00 = mu[idx_cell];
+            float m10 = mu[idx_cell + 1];
+            float m01 = mu[idx_cell + nx];
+            float m11 = mu[idx_cell + nx + 1];
+            float mu_xz = 4.0f / (1.0f / (m00 + 1e-6f) + 1.0f / (m10 + 1e-6f) +
+                                  1.0f / (m01 + 1e-6f) + 1.0f / (m11 + 1e-6f));
+            sxz[idx_cell] += dt * mu_xz * (dvz_dx + dvx_dz);
 
             if (sponge) {
                 float sp = sponge[idx_cell];
                 sxx[idx_cell] *= sp;
                 szz[idx_cell] *= sp;
                 sxz[idx_cell] *= sp;
-            }
-        }
-    }
-
-    // Free surface boundary condition at z = 0 (Levander 1988)
-    if (free_surface_top) {
-        #pragma omp parallel for schedule(static)
-        for (int ix = 0; ix < nx; ix++) {
-            szz[0 * nx + ix] = 0.0f;
-            sxz[0 * nx + ix] = 0.0f;
-            // sxx on surface determined by free surface relation: sxx = 4 * mu * (lambda+mu)/(lambda+2*mu) * dvx/dx
-            float lam = lambda[ix];
-            float m = mu[ix];
-            if (ix >= 2 && ix < nx - 2) {
-                float dvx_dx = (c1 * (vx[ix] - vx[ix - 1]) + c2 * (vx[ix + 1] - vx[ix - 2])) * idx;
-                sxx[ix] = 4.0f * m * (lam + m) / (lam + 2.0f * m + 1e-8f) * dvx_dx;
             }
         }
     }

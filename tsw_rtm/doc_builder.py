@@ -230,15 +230,36 @@ def build_das_guide_docx(output_dir: str, docx_path: str = None, parameters=None
     )
 
     add_heading_2("4.2 Imagen migrada final de la falla tectónica")
-    add_body(
-        "Resultado final de la correlación cruzada de tiempo cero y filtrado Laplaciano 2D sobre la imagen normalizada por iluminación, "
-        "enfocado en el plano de la discontinuidad y su propagación hacia el bloque derecho."
-    )
-    add_image_if_exists(
-        "4_das_migrated_fault_image.png",
-        width_inches=5.8,
-        caption="Figura 4.2: Imagen migrada TSW-RTM superpuesta sobre el modelo de velocidad de referencia."
-    )
+    ac_path = os.path.join(output_dir, "4_das_migrated_fault_image_acustico.png")
+    el_path = os.path.join(output_dir, "4_das_migrated_fault_image_elastico.png")
+    if os.path.exists(ac_path) and os.path.exists(el_path):
+        add_body(
+            "Resultado final de la correlación cruzada de tiempo cero normalizada por iluminación. "
+            "Se comparan el motor acústico escalar 2D con filtrado Laplaciano 2D (Figura 4.2a) y el motor elástico P-SV 2D de Levander "
+            "con normalización horizontal amortiguada por profundidad siguiendo a Li et al. (2020) (Figura 4.2b); "
+            "las animaciones paso a paso en formato .gif y la lámina comparativa combinada (4_das_migrated_fault_comparison.png) "
+            "se guardaron en el directorio de resultados."
+        )
+        add_image_if_exists(
+            "4_das_migrated_fault_image_acustico.png",
+            width_inches=5.8,
+            caption="Figura 4.2a: Imagen migrada TSW-RTM (motor acústico 2D) superpuesta sobre el modelo de velocidad de referencia."
+        )
+        add_image_if_exists(
+            "4_das_migrated_fault_image_elastico.png",
+            width_inches=5.8,
+            caption="Figura 4.2b: Imagen migrada TSW-RTM (motor elástico P-SV 2D de Levander) superpuesta sobre el modelo de velocidad de referencia."
+        )
+    else:
+        add_body(
+            "Resultado final de la correlación cruzada de tiempo cero y filtrado Laplaciano 2D sobre la imagen normalizada por iluminación, "
+            "enfocado en el plano de la discontinuidad y su propagación hacia el bloque derecho."
+        )
+        add_image_if_exists(
+            "4_das_migrated_fault_image.png",
+            width_inches=5.8,
+            caption="Figura 4.2: Imagen migrada TSW-RTM superpuesta sobre el modelo de velocidad de referencia."
+        )
 
     add_heading_2("4.3 Cuantificación de ondas emitidas, transmitidas y reflejadas")
     add_body(
