@@ -108,20 +108,27 @@ def quantify_2d_wave_energy_partition(
     x_pre = max(pad + 1, fx_p - 2)
     x_post = min(nx_p - pad - 2, fx_p + 2)
 
+    # Shallow zone (<= 400 m) outside transition smoothing for scalar Fresnel reference
+    iz_sh = max(4, min(nz, int(round(400.0 / dz))))
+    zs_sh = slice(2, iz_sh)
+    off = max(8, min(25, (nx_p - 2 * pad) // 10))
+    x_l = max(pad + 1, fx_p - off)
+    x_r = min(nx_p - pad - 2, fx_p + off)
+
     if source_ix <= fault_x_idx:
         e_inc = max(float(np.sum(_poynting_flux_x(snaps_nf, x_pre, zs, dx, dt_s)) * dz * dt_s), 0.0)
         e_net_pre = float(np.sum(_poynting_flux_x(snaps_f, x_pre, zs, dx, dt_s)) * dz * dt_s)
         e_trans = max(float(np.sum(_poynting_flux_x(snaps_f, x_post, zs, dx, dt_s)) * dz * dt_s), 0.0)
         e_refl = max(e_inc - e_net_pre, 0.0)
-        v1 = float(np.mean(bv_p[zs, x_pre]))
-        v2 = float(np.mean(bv_p[zs, x_post]))
+        v1 = float(np.mean(bv_p[zs_sh, x_l]))
+        v2 = float(np.mean(bv_p[zs_sh, x_r]))
     else:
         e_inc = max(float(np.sum(-_poynting_flux_x(snaps_nf, x_post, zs, dx, dt_s)) * dz * dt_s), 0.0)
         e_net_post = float(np.sum(-_poynting_flux_x(snaps_f, x_post, zs, dx, dt_s)) * dz * dt_s)
         e_trans = max(float(np.sum(-_poynting_flux_x(snaps_f, x_pre, zs, dx, dt_s)) * dz * dt_s), 0.0)
         e_refl = max(e_inc - e_net_post, 0.0)
-        v1 = float(np.mean(bv_p[zs, x_post]))
-        v2 = float(np.mean(bv_p[zs, x_pre]))
+        v1 = float(np.mean(bv_p[zs_sh, x_r]))
+        v2 = float(np.mean(bv_p[zs_sh, x_l]))
 
     inc_of_emit = 100.0 * e_inc / e_emit if e_emit > 0 else 0.0
     trans_of_emit = 100.0 * e_trans / e_emit if e_emit > 0 else 0.0
@@ -150,6 +157,7 @@ def quantify_2d_wave_energy_partition(
         "critical_angle_deg": crit_deg,
         "v1_mean_ms": v1,
         "v2_mean_ms": v2,
+        "fresnel_depth_m": float(iz_sh * dz),
         "source_x_km": source_ix * dx / 1000.0,
         "fault_x_km": fault_x_idx * dx / 1000.0,
     }
@@ -197,8 +205,9 @@ def quantify_real_das_fk_partition(
         e_trans_post = float(np.mean(np.sum(fwd[:, post_mask] ** 2, axis=0))) if np.any(post_mask) else 0.0
         e_refl_pre = float(np.mean(np.sum(bwd[:, pre_mask] ** 2, axis=0))) if np.any(pre_mask) else 0.0
 
-        trans_post_pct = 100.0 * e_trans_post / e_inc_pre if e_inc_pre > 0 else 0.0
-        refl_pre_pct = 100.0 * e_refl_pre / e_inc_pre if e_inc_pre > 0 else 0.0
+        has_pre_post = bool(np.any(pre_mask) and np.any(post_mask) and e_inc_pre > 0.0)
+        trans_post_pct = (100.0 * e_trans_post / e_inc_pre) if has_pre_post else None
+        refl_pre_pct = (100.0 * e_refl_pre / e_inc_pre) if has_pre_post else None
 
         per_source.append({
             "source": label,
@@ -210,8 +219,10 @@ def quantify_real_das_fk_partition(
 
     mean_fwd = float(np.mean([s["fwd_pct"] for s in per_source])) if per_source else 0.0
     mean_bwd = float(np.mean([s["bwd_pct"] for s in per_source])) if per_source else 0.0
-    mean_trans_post = float(np.mean([s["trans_post_over_pre_pct"] for s in per_source])) if per_source else 0.0
-    mean_refl_pre = float(np.mean([s["refl_pre_over_pre_pct"] for s in per_source])) if per_source else 0.0
+    valid_trans = [s["trans_post_over_pre_pct"] for s in per_source if s["trans_post_over_pre_pct"] is not None]
+    valid_refl = [s["refl_pre_over_pre_pct"] for s in per_source if s["refl_pre_over_pre_pct"] is not None]
+    mean_trans_post = float(np.mean(valid_trans)) if valid_trans else None
+    mean_refl_pre = float(np.mean(valid_refl)) if valid_refl else None
 
     return {
         "per_source": per_source,
@@ -244,8 +255,10 @@ def save_wave_energy_csv(path: str, sim_stats: Dict[str, Optional[float]], real_
         ),
         ("Real_DAS_FK", "Promedio_directa_transmitida_k_pos", f"{real_stats['mean_fwd_pct']:.2f}", "%"),
         ("Real_DAS_FK", "Promedio_reflejada_retro_k_neg", f"{real_stats['mean_bwd_pct']:.2f}", "%"),
-        ("Real_DAS_FK", "Transmitida_post_sobre_incidente_pre", f"{real_stats['mean_trans_post_over_pre_pct']:.2f}", "%"),
-        ("Real_DAS_FK", "Reflejada_pre_sobre_incidente_pre", f"{real_stats['mean_refl_pre_over_pre_pct']:.2f}", "%"),
+        ("Real_DAS_FK", "Transmitida_post_sobre_incidente_pre",
+         f"{real_stats['mean_trans_post_over_pre_pct']:.2f}" if real_stats.get("mean_trans_post_over_pre_pct") is not None else "N/A", "%"),
+        ("Real_DAS_FK", "Reflejada_pre_sobre_incidente_pre",
+         f"{real_stats['mean_refl_pre_over_pre_pct']:.2f}" if real_stats.get("mean_refl_pre_over_pre_pct") is not None else "N/A", "%"),
     ]
     for src in real_stats["per_source"]:
         rows.append(("Real_DAS_FK_Fuente", f"{src['source']}_directa_pos", f"{src['fwd_pct']:.2f}", "%"))
@@ -268,6 +281,11 @@ def build_wave_energy_doc_rows(
         if sim_stats["critical_angle_deg"] is not None
         else "N/A"
     )
+    depth_m = float(sim_stats.get("fresnel_depth_m", 400.0))
+    trans_post = real_stats.get("mean_trans_post_over_pre_pct")
+    refl_pre = real_stats.get("mean_refl_pre_over_pre_pct")
+    trans_str = f"{trans_post:.1f} %" if trans_post is not None else "N/A (sin receptores pre-gradiente)"
+    refl_str = f"{refl_pre:.1f} %" if refl_pre is not None else "N/A (sin receptores pre-gradiente)"
     return [
         ("Simulación 2D (sobre emitida)", "Energía total emitida por la fuente", f"{sim_stats['emitted_pct']:.1f} %"),
         ("Simulación 2D (sobre emitida)", "Energía incidente que alcanza la falla", f"{sim_stats['incident_of_emitted_pct']:.1f} %"),
@@ -275,10 +293,11 @@ def build_wave_energy_doc_rows(
         ("Simulación 2D (sobre emitida)", "Energía reflejada por la falla", f"{sim_stats['reflected_of_emitted_pct']:.1f} %"),
         ("Simulación 2D (plano de falla)", "Transmitida / Incidente en falla", f"{sim_stats['transmitted_of_incident_pct']:.1f} %"),
         ("Simulación 2D (plano de falla)", "Reflejada / Incidente en falla", f"{sim_stats['reflected_of_incident_pct']:.1f} %"),
-        ("Referencia analítica Fresnel", f"Incidencia normal (v1={sim_stats['v1_mean_ms']:.0f}, v2={sim_stats['v2_mean_ms']:.0f} m/s; θc={crit_str})",
+        (f"Cota escalar 1D (Fresnel, 0–{depth_m:.0f} m)",
+         f"Contraste lateral medio somero (v1={sim_stats['v1_mean_ms']:.0f}, v2={sim_stats['v2_mean_ms']:.0f} m/s; θc={crit_str})",
          f"T={sim_stats['fresnel_transmitted_pct']:.1f} % | R={sim_stats['fresnel_reflected_pct']:.1f} %"),
         ("Datos reales DAS (F-K global)", "Energía propagada adelante (+x, directa/transmitida)", f"{real_stats['mean_fwd_pct']:.1f} %"),
         ("Datos reales DAS (F-K global)", "Energía propagada atrás (-x, reflejada/retrodispersada)", f"{real_stats['mean_bwd_pct']:.1f} %"),
-        ("Datos reales DAS (pre vs. post falla)", "Transmitida post-falla / Incidente pre-falla", f"{real_stats['mean_trans_post_over_pre_pct']:.1f} %"),
-        ("Datos reales DAS (pre vs. post falla)", "Reflejada pre-falla / Incidente pre-falla", f"{real_stats['mean_refl_pre_over_pre_pct']:.1f} %"),
+        ("Datos reales DAS (razón post/pre)", "Energía media/canal transmitida post / incidente pre", trans_str),
+        ("Datos reales DAS (razón post/pre)", "Energía media/canal reflejada pre / incidente pre", refl_str),
     ]

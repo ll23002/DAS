@@ -1,4 +1,6 @@
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_var, "14")
 import time
 
 import numpy as np
@@ -11,7 +13,7 @@ from tsw_rtm.visualizer import (
     plot_flood_models,
     plot_tsw_rtm_image,
     plot_tsw_rtm_comparison,
-    save_wavefield_and_rtm_gif,
+    save_wavefield_and_rtm_animation,
 )
 
 
@@ -59,9 +61,9 @@ def run_benchmark_case(benchmark, sint, output_prefix: str, perturb_sed: float =
     src_ts, _ = ricker_wavelet(f0=sint.frecuencia_ricker_hz, dt=dt, t_length=sint.duracion_s)
 
     tipo_solver = getattr(sint, "tipo_solver", "acustico")
-    generar_gif = bool(getattr(sint, "generar_gif", True))
+    formato_anim = getattr(sint, "formato_animacion", "gif" if getattr(sint, "generar_gif", True) else "ninguno")
     solvers_to_run = ["acustico", "elastico"] if tipo_solver == "ambos" else [tipo_solver]
-    n_gif_frames = 45 if generar_gif else 0
+    n_gif_frames = 45 if formato_anim != "ninguno" else 0
 
     suffix = ""
     if perturb_sed != 0 or perturb_rock != 0:
@@ -136,7 +138,7 @@ def run_benchmark_case(benchmark, sint, output_prefix: str, perturb_sed: float =
                 save_path=f"{output_prefix}_migrated_image.png",
             )
 
-        if generar_gif:
+        if formato_anim != "ninguno":
             probe_six = int(src_x_indices[-1])
             probe_rec = np.array([probe_six], dtype=int)
             if stype == "elastico":
@@ -173,7 +175,7 @@ def run_benchmark_case(benchmark, sint, output_prefix: str, perturb_sed: float =
                     sel = np.unique(np.linspace(0, len(wf_snaps) - 1, min(45, len(wf_snaps)), dtype=int))
                     wave_frames = wf_snaps[sel]
                     wave_times = sel * sint.intervalo_instantaneas * dt
-                save_wavefield_and_rtm_gif(
+                save_wavefield_and_rtm_animation(
                     wave_frames=wave_frames,
                     wave_times=wave_times,
                     true_vel=benchmark.velocity_model,
@@ -182,11 +184,12 @@ def run_benchmark_case(benchmark, sint, output_prefix: str, perturb_sed: float =
                     dz=dz,
                     source_ix=probe_six,
                     source_iz=src_z_idx,
-                    save_path=f"{output_prefix}_migrated_image_{stype}.gif",
+                    save_prefix_or_path=f"{output_prefix}_migrated_image_{stype}",
                     solver_label=f"{benchmark.name} | {label_es}",
                     fault_label="True Fault Plane",
                     rtm_buildup_frames=rtm_res.buildup_frames,
                     fps=10,
+                    fmt=formato_anim,
                 )
 
     if tipo_solver == "ambos" and "acustico" in rtm_results and "elastico" in rtm_results:

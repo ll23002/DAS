@@ -50,6 +50,17 @@ def _validate_real(real: dict):
     _positive(cable, ["num_canales"], p + "cable.")
     if _require(cable, "canal_inicial", p + "cable.", int) < 0:
         raise ConfigError("'real.cable.canal_inicial' no puede ser negativo")
+    cable.setdefault("archivo_geometria", None)
+    _require(cable, "archivo_geometria", p + "cable.", (str, type(None)))
+    cable.setdefault("corregir_dx_opgw", True)
+    _require(cable, "corregir_dx_opgw", p + "cable.", bool)
+
+    real.setdefault("pozo", {})
+    pozo = _require(real, "pozo", p, dict)
+    pozo.setdefault("habilitar", True)
+    pozo.setdefault("inversion_dispersion", True)
+    _require(pozo, "habilitar", p + "pozo.", bool)
+    _require(pozo, "inversion_dispersion", p + "pozo.", bool)
 
     filtrado = _require(real, "filtrado", p, dict)
     _positive(filtrado, ["frecuencia_muestreo_hz", "frecuencia_min_hz", "frecuencia_max_hz"], p + "filtrado.")
@@ -82,6 +93,17 @@ def _validate_real(real: dict):
     _require(modelo, "sedimento_gradiente", p + "modelo_velocidad.", (int, float))
     _require(modelo, "roca_gradiente", p + "modelo_velocidad.", (int, float))
     _require(modelo, "sedimento_a_la_izquierda", p + "modelo_velocidad.", bool)
+    modelo.setdefault("origen_modelo", "manual")
+    origen = _require(modelo, "origen_modelo", p + "modelo_velocidad.", str).strip().lower()
+    if origen not in ("datos", "manual"):
+        raise ConfigError("'real.modelo_velocidad.origen_modelo' debe ser 'datos' o 'manual'")
+    modelo["origen_modelo"] = origen
+    modelo.setdefault("ventana_2d_canales", 600)
+    _positive(modelo, ["ventana_2d_canales"], p + "modelo_velocidad.")
+    modelo.setdefault("vp_vs_sedimento", 2.40)
+    modelo.setdefault("vp_vs_roca", 1.85)
+    modelo.setdefault("densidad_superficie_kgm3", 2350.0)
+    _positive(modelo, ["vp_vs_sedimento", "vp_vs_roca", "densidad_superficie_kgm3"], p + "modelo_velocidad.")
 
     mig = _require(real, "migracion", p, dict)
     _positive(mig, ["paso_tiempo_s", "frecuencia_ricker_hz", "celdas_esponja", "intervalo_instantaneas"],
@@ -91,8 +113,13 @@ def _validate_real(real: dict):
     if tipo not in ("acustico", "elastico", "ambos"):
         raise ConfigError("'real.migracion.tipo_solver' debe ser 'acustico', 'elastico' o 'ambos'")
     mig["tipo_solver"] = tipo
-    mig.setdefault("generar_gif", True)
-    _require(mig, "generar_gif", p + "migracion.", bool)
+    if "formato_animacion" not in mig:
+        mig["formato_animacion"] = "gif" if mig.get("generar_gif", True) else "ninguno"
+    fmt = _require(mig, "formato_animacion", p + "migracion.", str).strip().lower()
+    if fmt not in ("mp4", "gif", "ambos", "ninguno"):
+        raise ConfigError("'real.migracion.formato_animacion' debe ser 'mp4', 'gif', 'ambos' o 'ninguno'")
+    mig["formato_animacion"] = fmt
+    mig.setdefault("generar_gif", fmt in ("gif", "ambos"))
 
 
 def _validate_sintetico(sint: dict):
@@ -105,8 +132,13 @@ def _validate_sintetico(sint: dict):
     if tipo not in ("acustico", "elastico", "ambos"):
         raise ConfigError("'sintetico.tipo_solver' debe ser 'acustico', 'elastico' o 'ambos'")
     sint["tipo_solver"] = tipo
-    sint.setdefault("generar_gif", True)
-    _require(sint, "generar_gif", p, bool)
+    if "formato_animacion" not in sint:
+        sint["formato_animacion"] = "gif" if sint.get("generar_gif", True) else "ninguno"
+    fmt = _require(sint, "formato_animacion", p, str).strip().lower()
+    if fmt not in ("mp4", "gif", "ambos", "ninguno"):
+        raise ConfigError("'sintetico.formato_animacion' debe ser 'mp4', 'gif', 'ambos' o 'ninguno'")
+    sint["formato_animacion"] = fmt
+    sint.setdefault("generar_gif", fmt in ("gif", "ambos"))
     malla = _require(sint, "malla", p, dict)
     _positive(malla, ["celdas_x", "celdas_z", "paso_x_m", "paso_z_m"], p + "malla.")
 

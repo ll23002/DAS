@@ -9,6 +9,10 @@ Generates:
 - CSV export of every image matrix
 """
 
+import glob
+import os
+import shutil
+import subprocess
 import matplotlib
 matplotlib.use('Agg')  # Headless backend
 from matplotlib.colors import LinearSegmentedColormap
@@ -16,7 +20,7 @@ import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 
 def save_matrix_csv(
@@ -195,6 +199,12 @@ def plot_fk_spectra_batches(
     vmin = vmax - 25.0
     kmax = np.max(np.abs(wavenumbers))
 
+    for stale_path in glob.glob(f"{save_prefix}_batch*.png"):
+        try:
+            os.remove(stale_path)
+        except OSError:
+            pass
+
     saved_paths = []
     num_batches = int(np.ceil(n / batch_size))
 
@@ -246,6 +256,11 @@ def plot_ccf_and_green(
     if waveform_offset_km is None:
         waveform_offset_km = float(np.median(offsets_km))
     trace_idx = int(np.argmin(np.abs(offsets_km - waveform_offset_km)))
+    col_max = np.max(np.abs(green), axis=0)
+    if col_max[trace_idx] <= 1e-12:
+        active = np.where(col_max > 1e-12)[0]
+        if active.size > 0:
+            trace_idx = int(active[int(np.argmin(np.abs(offsets_km[active] - waveform_offset_km)))])
     trace_offset = float(offsets_km[trace_idx])
     extent = [offsets_km[0], offsets_km[-1], lags[-1], lags[0]]
 
@@ -299,9 +314,9 @@ def plot_flood_models(
     dz: float,
     fault_x_idx: int,
     save_path: str = "velocity_flood_models.png",
-    fault_label: str = "True Fault"
+    fault_label: str = "Máximo gradiente lateral"
 ):
-    """Plots true velocity model alongside sediment and metamorphic rock flood models."""
+    """Plots reference 2D Vs model alongside left and right velocity flood models."""
     nz, nx = true_vel.shape
     extent = [0, nx * dx / 1000, nz * dz / 1000, 0]
 
@@ -312,23 +327,23 @@ def plot_flood_models(
 
     im0 = axes[0].imshow(true_vel, aspect='auto', cmap='jet', extent=extent, vmin=vmin, vmax=vmax)
     axes[0].axvline(fault_x_idx * dx / 1000, color='black', linestyle='--', linewidth=2, label=fault_label)
-    axes[0].set_title("(a) True Velocity Model")
-    axes[0].set_ylabel("Depth (km)")
+    axes[0].set_title("(a) Modelo de referencia Vs(x, z)")
+    axes[0].set_ylabel("Profundidad (km)")
     axes[0].legend(loc='upper right')
 
     axes[1].imshow(sed_flood, aspect='auto', cmap='jet', extent=extent, vmin=vmin, vmax=vmax)
-    axes[1].set_title("(b) Sediment Flood Model (vs) - Forward Propagation")
-    axes[1].set_ylabel("Depth (km)")
+    axes[1].set_title("(b) Modelo de inundación izquierda (vs) — propagación directa")
+    axes[1].set_ylabel("Profundidad (km)")
 
     axes[2].imshow(rock_flood, aspect='auto', cmap='jet', extent=extent, vmin=vmin, vmax=vmax)
-    axes[2].set_title("(c) Metamorphic Rock Flood Model (vg) - Backward Propagation")
-    axes[2].set_xlabel("Distance (km)")
-    axes[2].set_ylabel("Depth (km)")
+    axes[2].set_title("(c) Modelo de inundación derecha (vg) — retropropagación")
+    axes[2].set_xlabel("Distancia (km)")
+    axes[2].set_ylabel("Profundidad (km)")
 
     # Position colorbar explicitly on the right without overlapping any plot
     fig.subplots_adjust(left=0.10, right=0.85, top=0.94, bottom=0.08, hspace=0.32)
     cbar_ax = fig.add_axes([0.88, 0.12, 0.025, 0.78])
-    fig.colorbar(im0, cax=cbar_ax, label='Velocity (m/s)')
+    fig.colorbar(im0, cax=cbar_ax, label='Velocidad Vs (m/s)')
 
     plt.savefig(save_path, dpi=200)
     plt.close()
@@ -442,15 +457,27 @@ def plot_fk_dispersion_image_c(
 
     ax.set_xlim(0.0, min(100.0, freqs[-1]))
     ax.set_ylim(0.0, min(25.0, wavenumbers_km[-1]))
-    ax.set_xlabel("Frequency (Hz)", fontsize=11)
-    ax.set_ylabel("Wavenumber (1/km)", fontsize=11)
-    ax.set_title("c) F-K Dispersion Spectrum (Energy ridge)", fontsize=12, fontweight='bold', loc='left')
-    fig.colorbar(im, ax=ax, label="Relative Power (dB)")
+    ax.set_xlabel("Frecuencia (Hz)", fontsize=11)
+    ax.set_ylabel("Número de onda (1/km)", fontsize=11)
+    ax.set_title("Espectro de dispersión F-K en banda ancha", fontsize=12, fontweight='bold', loc='left')
+    fig.colorbar(im, ax=ax, label="Potencia relativa (dB)")
 
     plt.tight_layout()
     plt.savefig(save_path, dpi=200)
     plt.close()
     print(f"Saved figure to {save_path}")
+
+
+def _clean_site_class(raw_cls: str) -> str:
+    """Replaces nested parentheses like 'Clase C (Suelo ...)' with 'Clase C: suelo ...'."""
+    s = str(raw_cls or "").strip()
+    if "(" in s and s.endswith(")"):
+        head, tail = s.split("(", 1)
+        tail = tail[:-1].strip()
+        if tail:
+            tail = tail[0].lower() + tail[1:]
+        return f"{head.strip()}: {tail}"
+    return s
 
 
 def _draw_layered_profile(ax, depth_m, vs_ms, z_lo, z_hi, label, lw=2.2):
@@ -467,6 +494,111 @@ def _draw_layered_profile(ax, depth_m, vs_ms, z_lo, z_hi, label, lw=2.2):
     ax.fill_betweenx(depth_m, 0, vs_ms, color='crimson', alpha=0.15)
 
 
+def plot_etesal_cable_map(
+    geom,
+    ch_start: int,
+    num_channels: int,
+    borehole_meta: dict,
+    borehole_proj: dict,
+    save_path: str = "0_mapa_cable_etesal_pozo.png",
+):
+    """
+    Plots regional ETESAL OPGW route (Acajutla -> Sonsonate -> Ateos) and local zoom
+    showing substations, towers, bends, active DAS corridor, and Acajutla borehole.
+    """
+    ch_end = ch_start + num_channels - 1
+    lat_act, lon_act, s_act, _ = geom.channel_to_coords(np.arange(ch_start, ch_end + 1))
+    _, slack = geom.effective_dx_ground(ch_start, num_channels)
+    mean_lat_rad = np.radians(float(np.mean(geom.cable_coords[:, 1])))
+    aspect_geo = 1.0 / max(np.cos(mean_lat_rad), 0.2)
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.6, 5.6))
+
+    # Panel (a): Full ETESAL OPGW corridor
+    ax = axes[0]
+    ax.plot(geom.cable_coords[:, 0], geom.cable_coords[:, 1], color="#64748b", lw=2.0, label="Cable OPGW ETESAL (52.6 km)")
+    ax.plot(lon_act, lat_act, color="#2563eb", lw=3.6, label=f"Tramo activo DAS (ch {ch_start}–{ch_end})")
+    if len(geom.towers_lonlat) > 0:
+        ax.scatter(geom.towers_lonlat[:, 0], geom.towers_lonlat[:, 1], marker="^", s=10, color="#94a3b8", alpha=0.55, label=f"Torres corredor ETESAL ({len(geom.towers_lonlat)})")
+
+    text_stroke = [pe.withStroke(linewidth=2.5, foreground="white")]
+    for idx_s, sub in enumerate(geom.substations):
+        ax.scatter([sub["lon"]], [sub["lat"]], marker="D", s=65, color="#f59e0b", edgecolor="black", zorder=6,
+                   label="Subestaciones ETESAL" if idx_s == 0 else None)
+        dy_off = 0.008 if idx_s != 1 else -0.012
+        ax.text(sub["lon"], sub["lat"] + dy_off, f"{sub['name']}\n({sub['s_ground_m']/1000:.1f} km)",
+                fontsize=8.0, fontweight="bold", ha="center", va="bottom" if dy_off > 0 else "top",
+                path_effects=text_stroke)
+
+    bends = geom.detect_bends(15.0)
+    if bends:
+        ax.scatter([b["lon"] for b in bends], [b["lat"] for b in bends], marker="o", s=26, color="#ea580c",
+                   alpha=0.85, zorder=5, label=f"Codos >15° ({len(bends)})")
+
+    ax.scatter([borehole_meta["lon"]], [borehole_meta["lat"]], marker="*", s=180, color="#dc2626",
+               edgecolor="black", zorder=8, label="Pozo Down-Hole N.° 1 (Acajutla)")
+    ax.set_aspect(aspect_geo)
+    ax.margins(x=0.06, y=0.16)
+    ax.set_xlabel("Longitud (°W)", fontsize=10.5)
+    ax.set_ylabel("Latitud (°N)", fontsize=10.5)
+    ax.set_title("a) Trazado completo fibra OPGW ETESAL (Acajutla – Ateos)", fontsize=11, fontweight="bold", loc="left")
+    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.legend(loc="lower right", fontsize=7.8, framealpha=0.92)
+
+    # Panel (b): Local zoom around S/E Acajutla, coils, bends, and borehole (first 6 km)
+    ax_z = axes[1]
+    zoom_m = geom.cable_dist_m <= 6500.0
+    if np.sum(zoom_m) < 2:
+        zoom_m = np.arange(len(geom.cable_dist_m)) < 15
+    ax_z.plot(geom.cable_coords[zoom_m, 0], geom.cable_coords[zoom_m, 1], color="#64748b", lw=2.2)
+
+    coil_ch = np.arange(0, min(90, ch_start + 1))
+    if len(coil_ch) > 1:
+        clat, clon, _, _ = geom.channel_to_coords(coil_ch)
+        ax_z.scatter(clon, clat, color="#9333ea", s=45, zorder=5, label=f"Bobina entrada S/E (ch 0–{coil_ch[-1]})")
+
+    z_act = s_act <= 6500.0
+    if np.any(z_act):
+        ax_z.plot(lon_act[z_act], lat_act[z_act], color="#2563eb", lw=3.6, label=f"Tramo activo (exceso OPGW ×{slack:.3f})")
+
+    tw_z = (geom.towers_s_m <= 6500.0) & (geom.towers_dist_m <= 500.0)
+    if np.any(tw_z):
+        ax_z.scatter(geom.towers_lonlat[tw_z, 0], geom.towers_lonlat[tw_z, 1], marker="^", s=34, color="#334155",
+                     zorder=5, label="Torres ETESAL (líneas 1 y 2)")
+
+    sub0 = geom.substations[0]
+    ax_z.scatter([sub0["lon"]], [sub0["lat"]], marker="D", s=80, color="#f59e0b", edgecolor="black", zorder=7)
+    ax_z.text(sub0["lon"], sub0["lat"] + 0.0022, "S/E Acajutla", fontsize=8.5, fontweight="bold", ha="left", path_effects=text_stroke)
+
+    lat_s, lon_s, _, _ = geom.channel_to_coords([ch_start])
+    ax_z.scatter([lon_s[0]], [lat_s[0]], marker="s", s=55, color="#0ea5e9", edgecolor="black", zorder=7, label=f"Inicio ventana (ch {ch_start})")
+
+    # Closest projection line to Borehole
+    ax_z.plot([borehole_meta["lon"], borehole_proj["proj_lon"]], [borehole_meta["lat"], borehole_proj["proj_lat"]],
+              linestyle=":", color="#dc2626", lw=2.0, zorder=6)
+    ax_z.scatter([borehole_proj["proj_lon"]], [borehole_proj["proj_lat"]], marker="o", s=45, color="#dc2626", edgecolor="white", zorder=7)
+    ax_z.scatter([borehole_meta["lon"]], [borehole_meta["lat"]], marker="*", s=210, color="#dc2626", edgecolor="black", zorder=8)
+    ax_z.text(
+        borehole_meta["lon"] + 0.001, borehole_meta["lat"] + 0.0012,
+        f"Pozo N.° 1 Acajutla\n(d = {borehole_proj['dist_m']:.0f} m de ch ~{borehole_proj['approx_channel']:.0f})",
+        fontsize=8.2, fontweight="bold", color="#991b1b", path_effects=text_stroke,
+    )
+
+    ax_z.set_aspect(aspect_geo)
+    ax_z.margins(x=0.10, y=0.14)
+    ax_z.set_xlabel("Longitud (°W)", fontsize=10.5)
+    ax_z.set_ylabel("Latitud (°N)", fontsize=10.5)
+    ax_z.set_title("b) Zoom corredor Acajutla – Pozo (0–6.5 km)", fontsize=11, fontweight="bold", loc="left")
+    ax_z.grid(True, linestyle="--", alpha=0.35)
+    ax_z.legend(loc="upper left", fontsize=7.8, framealpha=0.92)
+
+    fig.suptitle("Georreferenciación del cable OPGW ETESAL y sondeo de calibración", fontsize=12.5, fontweight="bold")
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
+    print(f"Saved figure to {save_path}")
+
+
 def plot_fv_and_1d_profile(
     freqs: np.ndarray,
     velocities_kms: np.ndarray,
@@ -476,22 +608,22 @@ def plot_fv_and_1d_profile(
     save_path: str = "2_2_fv_and_1d_profile.png",
     v_curve_kms: Optional[np.ndarray] = None,
     z_min_resolved: Optional[float] = None,
-    z_max_resolved: Optional[float] = None
+    z_max_resolved: Optional[float] = None,
+    inv_result=None,
+    hybrid_vs_ms: Optional[np.ndarray] = None,
 ):
     """
     Plots 2-panel figure:
-    (a) Phase Velocity (km/s) vs Frequency (Hz) (Normal modes and Leaky modes)
-    (b) 1D Shear-wave velocity (Vs) vs depth (m).
-    Replicates Numeral 2.2 Figure b).
+    (a) Phase Velocity (km/s) vs Frequency (Hz) with extracted curve & theoretical Rayleigh modes
+    (b) 1D Shear-wave velocity (Vs) vs depth (m) comparing empirical, hybrid, and inverted models.
     """
-    fig, axes = plt.subplots(1, 2, figsize=(13, 6), gridspec_kw={"width_ratios": [1.4, 0.9]})
+    fig, axes = plt.subplots(1, 2, figsize=(13.4, 6.1), gridspec_kw={"width_ratios": [1.4, 0.95]})
 
     # Panel a: f-v spectrum with normalized energy
     col_max = np.max(power_fv, axis=0, keepdims=True)
     global_max = np.max(power_fv)
     pos_cols = col_max[col_max > 0]
     ref_max = float(np.percentile(pos_cols, 90)) if pos_cols.size > 0 else float(global_max)
-    # Mask frequencies where signal is negligible (below 1% of 90th-percentile peak) to avoid amplifying numerical noise
     valid_cols = (col_max > 0.01 * ref_max)
     norm_fv = np.where(valid_cols, power_fv / (col_max + 1e-12), 0.0)
     norm_fv = np.clip(norm_fv, 0.0, 1.0)
@@ -511,27 +643,97 @@ def plot_fv_and_1d_profile(
         if np.any(finite_c):
             axes[0].plot(
                 freqs[finite_c], v_curve_kms[finite_c],
-                color='white', lw=2.0,
+                color='white', lw=2.1,
                 path_effects=[pe.withStroke(linewidth=3.4, foreground='black')],
                 label="Curva extraída v(f)"
             )
-            axes[0].legend(loc='upper right', fontsize=9, framealpha=0.88)
+    if inv_result is not None:
+        f_th = inv_result.f_eval
+        ok0 = np.isfinite(inv_result.c_m0_ms)
+        if np.any(ok0):
+            axes[0].plot(
+                f_th[ok0], inv_result.c_m0_ms[ok0] / 1000.0,
+                color='#22d3ee', lw=2.0, linestyle='-',
+                path_effects=[pe.withStroke(linewidth=3.0, foreground='black')],
+                label=f"M0 teórico (RMS {inv_result.rms_misfit_ms:.0f} m/s)"
+            )
+        ok1 = np.isfinite(inv_result.c_m1_ms)
+        if np.any(ok1):
+            axes[0].plot(
+                f_th[ok1], inv_result.c_m1_ms[ok1] / 1000.0,
+                color='#fde047', lw=1.7, linestyle='--',
+                path_effects=[pe.withStroke(linewidth=2.8, foreground='black')],
+                label="M1 teórico (1.er modo sup.)"
+            )
+    if (v_curve_kms is not None) or (inv_result is not None):
+        axes[0].legend(loc='upper right', fontsize=8.5, framealpha=0.90)
 
     axes[0].set_xlim(0.0, min(60.0, freqs[-1]))
     axes[0].set_ylim(velocities_kms[0], velocities_kms[-1])
-    axes[0].set_xlabel("Frequency (Hz)", fontsize=11)
-    axes[0].set_ylabel("Phase Velocity (km/s)", fontsize=11)
+    axes[0].set_xlabel("Frecuencia (Hz)", fontsize=11)
+    axes[0].set_ylabel("Velocidad de fase (km/s)", fontsize=11)
     axes[0].set_title("a) Espectro F-V (Velocidad de fase)", fontsize=11, fontweight='bold', loc='left')
-    fig.colorbar(im, ax=axes[0], label="Normalized energy")
+    fig.colorbar(im, ax=axes[0], label="Energía normalizada")
 
-    # Annotations like paper (Normal modes, Leaky modes)
-    if freqs[-1] >= 40:
-        axes[0].annotate("Normal modes", xy=(25, 1.4), xytext=(35, 1.1),
-                         arrowprops=dict(color='white', arrowstyle='->', lw=1.4),
-                         fontsize=10, fontweight='bold', bbox=dict(boxstyle='round,pad=0.2', facecolor='white', alpha=0.85))
-        axes[0].annotate("Leaky modes", xy=(55, 2.7), xytext=(45, 3.3),
-                         arrowprops=dict(color='white', arrowstyle='->', lw=1.4),
-                         fontsize=10, fontweight='bold', bbox=dict(boxstyle='round,pad=0.2', facecolor='white', alpha=0.85))
+    # Annotations (Normal modes, Leaky modes) anchored dynamically to actual spectral energy
+    f_plot_max = min(60.0, float(freqs[-1]))
+    if f_plot_max >= 35.0:
+        # 1) Normal modes: point directly onto the extracted dispersion ridge around ~22 Hz
+        f_norm, v_norm = 22.0, 1.1
+        if v_curve_kms is not None:
+            fc_mask = np.isfinite(v_curve_kms) & (freqs >= 12.0) & (freqs <= min(32.0, f_plot_max))
+            if np.any(fc_mask):
+                f_norm = float(np.clip(22.0, freqs[fc_mask][0], freqs[fc_mask][-1]))
+                v_norm = float(np.interp(f_norm, freqs[fc_mask], v_curve_kms[fc_mask]))
+        else:
+            fm = (freqs >= 14.0) & (freqs <= 30.0)
+            vm = (velocities_kms >= 0.6) & (velocities_kms <= 1.8)
+            if np.any(fm) and np.any(vm):
+                sub = norm_fv[np.ix_(vm, fm)]
+                vi, fi = np.unravel_index(int(np.argmax(sub)), sub.shape)
+                f_norm = float(freqs[fm][fi])
+                v_norm = float(velocities_kms[vm][vi])
+
+        axes[0].annotate(
+            "Modos normales",
+            xy=(f_norm, v_norm),
+            xytext=(min(f_norm + 6.0, f_plot_max - 16.0), min(v_norm + 0.68, 2.05)),
+            arrowprops=dict(color='white', arrowstyle='->', lw=1.6),
+            fontsize=9.5,
+            fontweight='bold',
+            bbox=dict(boxstyle='round,pad=0.2', facecolor='white', alpha=0.88),
+        )
+
+        # 2) Leaky modes: point to the strongest high-velocity energy patch (Vs < v_phase < Vp)
+        fm_l = (freqs >= 12.0) & (freqs <= min(32.0, f_plot_max - 12.0))
+        vm_l = (velocities_kms >= 2.5) & (velocities_kms <= min(3.82, float(velocities_kms[-1]) - 0.12))
+        if np.any(fm_l) and np.any(vm_l):
+            sub_l = norm_fv[np.ix_(vm_l, fm_l)]
+            # Smooth locally so the arrow targets the center of an energy patch, not an isolated pixel
+            k_v = min(7, sub_l.shape[0])
+            k_f = min(7, sub_l.shape[1])
+            if k_v >= 3 and k_f >= 3:
+                ker_v = np.ones(k_v) / k_v
+                ker_f = np.ones(k_f) / k_f
+                sm_l = np.apply_along_axis(lambda a: np.convolve(a, ker_f, mode='same'), 1, sub_l)
+                sm_l = np.apply_along_axis(lambda a: np.convolve(a, ker_v, mode='same'), 0, sm_l)
+            else:
+                sm_l = sub_l
+            if float(np.max(sm_l)) >= 0.35:
+                vi_l, fi_l = np.unravel_index(int(np.argmax(sm_l)), sm_l.shape)
+                f_leak = float(freqs[fm_l][fi_l])
+                v_leak = float(velocities_kms[vm_l][vi_l])
+                txt_f = min(max(f_leak + 7.0, 24.0), f_plot_max - 16.0)
+                txt_v = max(2.35, min(v_leak - 0.85, 2.95))
+                axes[0].annotate(
+                    "Modos con fuga",
+                    xy=(f_leak, v_leak),
+                    xytext=(txt_f, txt_v),
+                    arrowprops=dict(color='white', arrowstyle='->', lw=1.6),
+                    fontsize=9.5,
+                    fontweight='bold',
+                    bbox=dict(boxstyle='round,pad=0.2', facecolor='white', alpha=0.88),
+                )
 
     # Panel b: 1D Vs profile in depth
     if len(depth_m) > 0 and len(vs_kms) > 0:
@@ -539,35 +741,56 @@ def plot_fv_and_1d_profile(
         z_max_d = float(np.max(depth_m))
         z_lo = float(z_min_resolved) if (z_min_resolved is not None and z_min_resolved > 0.0) else 0.0
         z_hi = float(z_max_resolved) if (z_max_resolved is not None and z_max_resolved < z_max_d) else z_max_d
-        has_extrap = (z_lo > 0.0) or (z_hi < z_max_d - 1e-3)
+        has_deep_extrap = z_hi < z_max_d - 1e-3
+        has_extrap = (z_lo > 0.0) or has_deep_extrap
 
         if has_extrap:
-            _draw_layered_profile(axes[1], depth_m, vs_ms, z_lo, z_hi, "Vs estimado (1D)", lw=2.2)
-            extrap_labeled = False
+            _draw_layered_profile(axes[1], depth_m, vs_ms, z_lo, z_hi, "DAS puro (λ/2)", lw=2.0)
             if z_lo > 0.0:
-                axes[1].axhspan(0.0, z_lo, color='gray', alpha=0.15, label="Zona extrapolada")
-                extrap_labeled = True
-            if z_hi < z_max_d - 1e-3:
-                axes[1].axhspan(z_hi, z_max_d, color='gray', alpha=0.15,
-                                label=None if extrap_labeled else "Zona extrapolada")
+                axes[1].axhspan(0.0, z_lo, color='gray', alpha=0.14,
+                                label=None if has_deep_extrap else "Zona extrapolada")
+            if has_deep_extrap:
+                axes[1].axhspan(z_hi, z_max_d, color='gray', alpha=0.14,
+                                label=f"Zona extrapolada ($>\\lambda_{{\\max}}/2 \\approx {z_hi:.0f}$ m)")
         else:
-            _draw_layered_profile(axes[1], depth_m, vs_ms, 0.0, z_max_d, "Vs estimado (1D)", lw=2.2)
+            _draw_layered_profile(axes[1], depth_m, vs_ms, 0.0, z_max_d, "DAS puro (λ/2)", lw=2.0)
 
-        v_lo, v_hi = float(np.min(vs_ms)), float(np.max(vs_ms))
+        if z_max_resolved is not None and float(z_max_resolved) > 0.0:
+            z_cons = float(z_max_resolved) * (2.0 / 3.0)
+            if 0.0 < z_cons < z_max_d - 30.0:
+                axes[1].axhline(z_cons, color='#64748b', linestyle=':', lw=1.2,
+                                label=f"Sensibilidad $\\lambda_{{\\max}}/3 \\approx {z_cons:.0f}$ m")
+
+        all_v = [vs_ms]
+        if hybrid_vs_ms is not None:
+            axes[1].plot(hybrid_vs_ms, depth_m, color='#0f766e', lw=2.0, label="Híbrido Pozo+DAS")
+            all_v.append(hybrid_vs_ms)
+        if inv_result is not None:
+            has_deep_lvz = (
+                hasattr(inv_result, "vs_layers_ms")
+                and len(inv_result.vs_layers_ms) >= 6
+                and float(inv_result.vs_layers_ms[5]) < float(inv_result.vs_layers_ms[4])
+            )
+            inv_lbl = "Inversión 1D Rayleigh (LVZ 50–70 m)" if has_deep_lvz else "Inversión 1D Rayleigh (no monótona)"
+            axes[1].plot(inv_result.vs_grid_ms, inv_result.z_grid_m, color='#1d4ed8', lw=2.2, linestyle='-', label=inv_lbl)
+            all_v.append(inv_result.vs_grid_ms)
+
+        v_cat = np.concatenate(all_v)
+        v_lo, v_hi = float(np.min(v_cat)), float(np.max(v_cat))
         pad = max(120.0, 0.12 * (v_hi - v_lo))
         x_min = max(0.0, float(np.floor((v_lo - pad) / 100.0) * 100.0))
         x_max = float(np.ceil((v_hi + pad) / 100.0) * 100.0)
         axes[1].set_xlim(x_min, x_max)
-        axes[1].set_ylim(z_max_d, 0.0)  # Inverted depth axis (0 at top)
+        axes[1].set_ylim(z_max_d, 0.0)
         axes[1].set_xlabel("Vs (m/s)", fontsize=11)
         axes[1].set_ylabel("Profundidad z (m)", fontsize=11)
-        axes[1].set_title("b) Modelo 1D regional (0 - 1000 m)", fontsize=11, fontweight='bold', loc='left')
+        axes[1].set_title("b) Modelo 1D regional (0 – 1000 m)", fontsize=11, fontweight='bold', loc='left')
         axes[1].grid(True, linestyle='--', alpha=0.5)
-        axes[1].legend(loc='lower right' if np.mean(vs_ms[depth_m > 0.7 * z_max_d]) < 0.5 * (x_min + x_max) else 'lower left')
+        axes[1].legend(loc='lower left' if np.mean(vs_ms[depth_m > 0.7 * z_max_d]) > 0.5 * (x_min + x_max) else 'lower right', fontsize=8.2, framealpha=0.92)
     else:
         axes[1].text(0.5, 0.5, "Datos de profundidad insuficientes", ha='center', va='center')
 
-    fig.suptitle("2.2 Espectros frecuencia-velocidad y modelo 1D en profundidad", fontsize=12, fontweight='bold')
+    fig.suptitle("Espectro frecuencia–velocidad de fase, inversión Rayleigh 1D y modelo regional", fontsize=12, fontweight='bold')
     plt.tight_layout()
     plt.savefig(save_path, dpi=200)
     plt.close()
@@ -581,73 +804,192 @@ def plot_depth_zoom_vs30(
     site_class: str,
     save_path: str = "2_2_c_vs30_depth_zoom.png",
     z_min_resolved: Optional[float] = None,
-    z_max_resolved: Optional[float] = None
+    z_max_resolved: Optional[float] = None,
+    borehole_z: Optional[np.ndarray] = None,
+    borehole_vs: Optional[np.ndarray] = None,
+    hybrid_vs: Optional[np.ndarray] = None,
+    inverted_z: Optional[np.ndarray] = None,
+    inverted_vs: Optional[np.ndarray] = None,
+    vs30_borehole: Optional[float] = None,
+    site_class_borehole: Optional[str] = None,
+    vs30_hybrid: Optional[float] = None,
+    site_class_hybrid: Optional[str] = None,
+    litho_horizons: Optional[Sequence[Tuple[float, str]]] = None,
 ):
     """
-    Plots zoomed 1D shear-wave velocity profile down to 400 m,
-    highlighting the 30 m depth horizon and the calculated Vs30.
+    Plots zoomed 1D shear-wave velocity profile down to 400 m, comparing pure DAS,
+    hybrid borehole+DAS calibration, inverted 1D Rayleigh model, and measured Down-Hole data.
     """
-    fig, ax = plt.subplots(figsize=(7, 6))
+    fig, ax = plt.subplots(figsize=(7.6, 6.2))
 
     mask400 = (depth_m >= 0.0) & (depth_m <= 400.0)
     z_sub = depth_m[mask400]
-    vs_sub = vs_kms[mask400] * 1000.0  # convert to m/s
+    vs_sub = vs_kms[mask400] * 1000.0
 
     z_lo = float(z_min_resolved) if (z_min_resolved is not None and z_min_resolved > 0.0) else 0.0
     z_hi = min(400.0, float(z_max_resolved)) if z_max_resolved is not None else 400.0
     has_extrap = (z_lo > 0.0) or (z_hi < 399.0)
 
     if has_extrap:
-        _draw_layered_profile(ax, z_sub, vs_sub, z_lo, z_hi, "Perfil Vs (0 - 400 m)", lw=2.3)
+        _draw_layered_profile(ax, z_sub, vs_sub, z_lo, z_hi, "DAS puro (0–400 m)", lw=2.0)
         extrap_labeled = False
         if z_lo > 0.0:
-            ax.axhspan(0.0, z_lo, color='gray', alpha=0.15, label="Zona extrapolada")
+            ax.axhspan(0.0, z_lo, color='gray', alpha=0.14, label="Zona ciega DAS (extrapolada)")
             extrap_labeled = True
         if z_hi < 399.0:
-            ax.axhspan(z_hi, 400.0, color='gray', alpha=0.15,
+            ax.axhspan(z_hi, 400.0, color='gray', alpha=0.14,
                        label=None if extrap_labeled else "Zona extrapolada")
     else:
-        _draw_layered_profile(ax, z_sub, vs_sub, 0.0, 400.0, "Perfil Vs (0 - 400 m)", lw=2.2)
+        _draw_layered_profile(ax, z_sub, vs_sub, 0.0, 400.0, "DAS puro (0–400 m)", lw=2.0)
 
-    # 30 m horizontal reference line
-    ax.axhline(30.0, color='blue', linestyle='--', lw=2.0, label="Profundidad 30 m (Vs30)")
+    v_sets = [vs_sub]
+    if hybrid_vs is not None:
+        hyb_sub = np.asarray(hybrid_vs)[mask400]
+        ax.plot(hyb_sub, z_sub, color='#0f766e', lw=2.2, label="Perfil híbrido (Pozo + DAS)")
+        v_sets.append(hyb_sub)
+    if inverted_z is not None and inverted_vs is not None:
+        m_inv = (inverted_z >= 0.0) & (inverted_z <= 400.0)
+        if np.any(m_inv):
+            ax.plot(inverted_vs[m_inv], inverted_z[m_inv], color='#1d4ed8', lw=2.1, label="Inversión 1D Rayleigh")
+            v_sets.append(inverted_vs[m_inv])
+    if borehole_z is not None and borehole_vs is not None:
+        fin = np.isfinite(borehole_vs) & (borehole_z <= 50.0)
+        if np.any(fin):
+            ax.plot(borehole_vs[fin], borehole_z[fin], color='#15803d', lw=2.4, linestyle='-', zorder=6,
+                    label="Pozo Down-Hole medido (0–50 m)")
+            v_sets.append(borehole_vs[fin])
 
-    # Inverted depth axis (0 at top, 400 at bottom)
+    if litho_horizons:
+        for z_h, _ in litho_horizons:
+            if 0.0 < z_h <= 100.0:
+                ax.axhline(z_h, color='#94a3b8', linestyle=':', lw=0.9, alpha=0.8)
+
+    ax.axhline(30.0, color='blue', linestyle='--', lw=1.8, label="Horizonte 30 m (Vs30)")
     ax.set_ylim(400.0, 0.0)
-    v_lo, v_hi = float(np.min(vs_sub)), float(np.max(vs_sub))
-    pad = max(120.0, 0.12 * (v_hi - v_lo))
+
+    v_cat = np.concatenate(v_sets)
+    v_lo, v_hi = float(np.min(v_cat)), float(np.max(v_cat))
+    pad = max(120.0, 0.10 * (v_hi - v_lo))
     x_min = max(0.0, float(np.floor((v_lo - pad) / 100.0) * 100.0))
     x_max = float(np.ceil((v_hi + pad) / 100.0) * 100.0)
     ax.set_xlim(x_min, x_max)
     ax.set_xlabel("Velocidad de onda de corte Vs (m/s)", fontsize=11)
     ax.set_ylabel("Profundidad z (m)", fontsize=11)
-    ax.set_title("c) Perfil 1D somero (0 - 400 m) y estimación de Vs30", fontsize=12, fontweight='bold', loc='left')
+    ax.set_title("Perfil 1D somero (0 – 400 m) y calibración de Vs30", fontsize=11.5, fontweight='bold', loc='left')
     ax.grid(True, linestyle='--', alpha=0.5)
 
-    # Place Vs30 box and legend on whichever side has more open space
-    mid_x = 0.5 * (x_min + x_max)
-    idx_220 = int(np.argmin(np.abs(z_sub - 220.0)))
-    idx_350 = int(np.argmin(np.abs(z_sub - 350.0)))
-    box_on_right = vs_sub[idx_220] < mid_x
-    legend_on_right = vs_sub[idx_350] < mid_x
+    lines = [f"Vs30 DAS puro = {vs30_val:.1f} m/s ({_clean_site_class(site_class)})"]
+    if vs30_hybrid is not None and site_class_hybrid is not None:
+        lines.insert(0, f"Vs30 Híbrido = {vs30_hybrid:.1f} m/s ({_clean_site_class(site_class_hybrid)})")
+    if vs30_borehole is not None and site_class_borehole is not None:
+        lines.insert(0, f"Vs30 Pozo (directo) = {vs30_borehole:.1f} m/s ({_clean_site_class(site_class_borehole)})")
+    text_info = "\n".join(lines)
 
-    text_info = f"Vs30 = {vs30_val:.1f} m/s\n{site_class}"
     ax.text(
-        0.96 if box_on_right else 0.04,
-        0.45,
-        text_info,
-        transform=ax.transAxes,
-        fontsize=11,
-        fontweight='bold',
-        va='center',
-        ha='right' if box_on_right else 'left',
-        bbox=dict(boxstyle='round,pad=0.5', facecolor='aliceblue', edgecolor='blue', alpha=0.92)
+        0.04, 0.50, text_info,
+        transform=ax.transAxes, fontsize=9.2, fontweight='bold',
+        va='center', ha='left',
+        bbox=dict(boxstyle='round,pad=0.45', facecolor='aliceblue', edgecolor='#2563eb', alpha=0.94)
     )
-
-    ax.legend(loc='lower right' if legend_on_right else 'lower left', framealpha=0.92)
+    ax.legend(loc='lower left', fontsize=8.3, framealpha=0.94)
     plt.tight_layout()
     plt.savefig(save_path, dpi=200)
     plt.close()
+    print(f"Saved figure to {save_path}")
+
+
+def plot_borehole_local_validation(
+    z_fine: np.ndarray,
+    bh_vs: np.ndarray,
+    bh_nu: np.ndarray,
+    bh_vp: np.ndarray,
+    local_das_vs: np.ndarray,
+    hybrid_vs: np.ndarray,
+    inv_z: Optional[np.ndarray],
+    inv_vs: Optional[np.ndarray],
+    litho_horizons: Sequence[Tuple[float, str]],
+    ch_local_range: Tuple[int, int],
+    borehole_proj: dict,
+    save_path: str = "2_2_d_borehole_local_validation.png",
+):
+    """
+    Detailed 0-80 m comparison between Acajutla Down-Hole measurements (Vs, Vp/Vs, Poisson nu),
+    local DAS dispersion near the borehole, hybrid calibrated profile, and 1D Rayleigh inversion.
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 5.8), sharey=True, gridspec_kw={"width_ratios": [1.35, 0.85]})
+
+    m80 = z_fine <= 80.0
+    zf = z_fine[m80]
+    ax = axes[0]
+
+    fin_bh = np.isfinite(bh_vs[m80])
+    if np.any(fin_bh):
+        ax.plot(bh_vs[m80][fin_bh], zf[fin_bh], color="#15803d", lw=2.7, label="Pozo Down-Hole medido (0–50 m)")
+        ax.fill_betweenx(zf[fin_bh], 0.0, bh_vs[m80][fin_bh], color="#22c55e", alpha=0.12)
+
+    ax.plot(local_das_vs[m80], zf, color="#ea580c", lw=2.0, linestyle="--",
+            label=f"DAS ventana local (ch {ch_local_range[0]}–{ch_local_range[1]})")
+    ax.plot(hybrid_vs[m80], zf, color="#0f766e", lw=2.1, linestyle="-.",
+            label="Perfil híbrido calibrado (Pozo + DAS)")
+    if inv_z is not None and inv_vs is not None:
+        mi = inv_z <= 80.0
+        if np.any(mi):
+            m_above = (inv_z >= 30.0) & (inv_z < 50.0)
+            m_lvz = (inv_z >= 50.0) & (inv_z <= 70.0)
+            has_lvz_50_70 = (
+                np.any(m_above) and np.any(m_lvz)
+                and float(np.mean(inv_vs[m_lvz])) < float(np.mean(inv_vs[m_above]))
+            )
+            inv_lbl = "Inversión 1D Rayleigh (LVZ 50–70 m)" if has_lvz_50_70 else "Inversión 1D Rayleigh (no monótona)"
+            ax.plot(inv_vs[mi], inv_z[mi], color="#1d4ed8", lw=2.2, label=inv_lbl)
+
+    for z_h, lbl in litho_horizons:
+        if z_h <= 80.0:
+            ax.axhline(z_h, color="#475569", linestyle=":", lw=1.1, alpha=0.8)
+            if 29.0 <= z_h <= 30.5:
+                y_txt, va_txt = z_h + 0.8, "top"
+            else:
+                y_txt, va_txt = z_h - 0.6, "bottom"
+            ax.text(1680.0, y_txt, lbl, fontsize=7.6, color="#334155", ha="right", va=va_txt,
+                    bbox=dict(boxstyle="round,pad=0.12", facecolor="white", edgecolor="none", alpha=0.82))
+
+    ax.set_xlim(0.0, 1750.0)
+    ax.set_ylim(80.0, 0.0)
+    ax.set_xlabel("Velocidad de onda de corte Vs (m/s)", fontsize=10.5)
+    ax.set_ylabel("Profundidad z (m)", fontsize=10.5)
+    ax.set_title(
+        f"a) Validación somera 0–80 m (Pozo a {borehole_proj['dist_m']:.0f} m de ch ~{borehole_proj['approx_channel']:.0f})",
+        fontsize=10.5, fontweight="bold", loc="left"
+    )
+    ax.grid(True, linestyle="--", alpha=0.45)
+    ax.legend(loc="lower left", fontsize=8.0, framealpha=0.93)
+
+    # Panel (b): Vp/Vs and Poisson ratio measured in Down-Hole
+    ax2 = axes[1]
+    vp_vs_bh = bh_vp[m80][fin_bh] / bh_vs[m80][fin_bh]
+    nu_vals = bh_nu[m80][fin_bh]
+    ax2.plot(vp_vs_bh, zf[fin_bh], color="#7c3aed", lw=2.4, label="Razón Vp/Vs (Down-Hole)")
+    ax2.axvline(1.73, color="#94a3b8", linestyle="--", lw=1.3, label="Referencia roca seca (Vp/Vs = 1.73)")
+    ax2.axhline(28.0, color="#0284c7", linestyle=":", lw=1.4, label="Nivel freático (28 m)")
+    ax2.set_xlim(1.3, 3.2)
+    ax2.set_xlabel("Razón Vp/Vs (adimensional)", fontsize=10.5)
+    ax2.set_title("b) Razón elástica Vp/Vs y coeficiente de Poisson", fontsize=10.5, fontweight="bold", loc="left")
+    ax2.grid(True, linestyle="--", alpha=0.45)
+
+    ax2_top = ax2.twiny()
+    ax2_top.plot(nu_vals, zf[fin_bh], color="#0284c7", lw=1.8, linestyle="-.", label="Poisson ν")
+    ax2_top.set_xlim(0.10, 0.48)
+    ax2_top.set_xlabel("Coeficiente de Poisson ν", fontsize=9.5, color="#0284c7")
+    ax2_top.tick_params(axis="x", labelcolor="#0284c7")
+
+    h1, l1 = ax2.get_legend_handles_labels()
+    h2, l2 = ax2_top.get_legend_handles_labels()
+    ax2.legend(h1 + h2, l1 + l2, loc="lower left", fontsize=7.8, framealpha=0.93)
+
+    fig.suptitle("Validación directa con Sondeo Geológico y Down-Hole Acajutla (Pozo N.° 1)", fontsize=12, fontweight="bold")
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
     print(f"Saved figure to {save_path}")
 
 
@@ -689,10 +1031,10 @@ def plot_fs_spectrum(
 
     ax.set_xlim(0.0, min(60.0, freqs[-1]))
     ax.set_ylim(slowness_skm[0], slowness_skm[-1])
-    ax.set_xlabel("Frequency (Hz)", fontsize=11)
-    ax.set_ylabel("Phase Slowness (s/km)", fontsize=11)
-    ax.set_title("2.3 Espectros f-s (Lentitud de fase vs frecuencia)", fontsize=12, fontweight='bold')
-    fig.colorbar(im, ax=ax, label="Normalized energy")
+    ax.set_xlabel("Frecuencia (Hz)", fontsize=11)
+    ax.set_ylabel("Lentitud de fase (s/km)", fontsize=11)
+    ax.set_title("Espectro frecuencia–lentitud de fase (f-s)", fontsize=12, fontweight='bold')
+    fig.colorbar(im, ax=ax, label="Energía normalizada")
 
     plt.tight_layout()
     plt.savefig(save_path, dpi=200)
@@ -747,9 +1089,10 @@ def plot_wave_energy_partition(
         )
 
     crit = sim_stats.get("critical_angle_deg")
+    depth_f = float(sim_stats.get("fresnel_depth_m", 400.0))
     crit_txt = f" | θc={crit:.1f}°" if crit is not None else ""
     info_a = (
-        f"Fresnel normal: T={sim_stats['fresnel_transmitted_pct']:.1f}%, "
+        f"Fresnel somero (0–{depth_f:.0f} m): T={sim_stats['fresnel_transmitted_pct']:.1f}%, "
         f"R={sim_stats['fresnel_reflected_pct']:.1f}%\n"
         f"v1={sim_stats['v1_mean_ms']:.0f} m/s, v2={sim_stats['v2_mean_ms']:.0f} m/s{crit_txt}"
     )
@@ -789,10 +1132,14 @@ def plot_wave_energy_partition(
     if len(x_b) > 1:
         ax_b.axvline(len(x_b) - 1.5, color="gray", linestyle="--", linewidth=1.0, alpha=0.8)
 
+    t_post = real_stats.get("mean_trans_post_over_pre_pct")
+    r_pre = real_stats.get("mean_refl_pre_over_pre_pct")
+    t_post_s = f"{t_post:.1f}%" if t_post is not None else "N/A"
+    r_pre_s = f"{r_pre:.1f}%" if r_pre is not None else "N/A"
     info_b = (
         f"Razón post/pre falla (energía media/canal):\n"
-        f"Transmitida post / Incidente pre = {real_stats['mean_trans_post_over_pre_pct']:.1f}%\n"
-        f"Reflejada pre / Incidente pre = {real_stats['mean_refl_pre_over_pre_pct']:.1f}%"
+        f"Transmitida post / Incidente pre = {t_post_s}\n"
+        f"Reflejada pre / Incidente pre = {r_pre_s}"
     )
     ax_b.text(
         0.02, 0.96, info_b,
@@ -807,7 +1154,7 @@ def plot_wave_energy_partition(
     ax_b.legend(loc="upper right", fontsize=8.5, framealpha=0.92)
     ax_b.grid(axis="y", linestyle="--", alpha=0.4)
 
-    fig.suptitle("4.3 Cuantificación de ondas emitidas, transmitidas y reflejadas", fontsize=12.5, fontweight="bold")
+    fig.suptitle("Cuantificación de ondas emitidas, transmitidas y reflejadas", fontsize=12.5, fontweight="bold")
     plt.tight_layout()
     plt.savefig(save_path, dpi=200)
     plt.close()
@@ -869,7 +1216,7 @@ def _wavefront_transparent_rdbu():
     return LinearSegmentedColormap.from_list("wavefront_rdbu", colors)
 
 
-def save_wavefield_and_rtm_gif(
+def save_wavefield_and_rtm_animation(
     wave_frames: np.ndarray,
     wave_times: np.ndarray,
     true_vel: np.ndarray,
@@ -878,26 +1225,36 @@ def save_wavefield_and_rtm_gif(
     dz: float,
     source_ix: int,
     source_iz: int,
-    save_path: str,
+    save_prefix_or_path: str,
     solver_label: str,
     fault_label: str = "Falla supuesta",
     source_label: str = "Fuente virtual",
     rtm_buildup_frames: Optional[np.ndarray] = None,
     fps: int = 10,
-):
+    fmt: str = "mp4",
+) -> List[str]:
     """
-    Renders an animated GIF showing:
-      (a) Real-time 2D wave propagation across the fault block model
+    Renders animated visualization showing:
+      (a) Real-time 2D wave propagation across the velocity model
       (b) Progressive TSW-RTM migrated image buildup (if rtm_buildup_frames is given)
+    Supports fmt = 'mp4' (24-bit full color H.264 matching PNG fidelity), 'gif', or 'ambos'.
     """
+    fmt_norm = str(fmt).strip().lower()
+    if fmt_norm == "ninguno":
+        return []
+    want_mp4 = fmt_norm in ("mp4", "ambos")
+    want_gif = fmt_norm in ("gif", "ambos")
+
+    stem = save_prefix_or_path[:-4] if save_prefix_or_path.lower().endswith((".mp4", ".gif")) else save_prefix_or_path
     nz, nx = true_vel.shape
     extent = [0.0, nx * dx / 1000.0, nz * dz / 1000.0, 0.0]
     fault_z, fault_x = np.where(fault_mask)
     has_rtm = rtm_buildup_frames is not None and len(rtm_buildup_frames) == len(wave_frames)
 
     n_rows = 2 if has_rtm else 1
-    fig_h = 7.1 if has_rtm else 4.3
-    fig, axes = plt.subplots(n_rows, 1, figsize=(9.2, fig_h), dpi=95, squeeze=False)
+    fig_h = 7.2 if has_rtm else 4.4
+    render_dpi = 175 if want_mp4 else 95
+    fig, axes = plt.subplots(n_rows, 1, figsize=(9.6, fig_h), dpi=render_dpi, squeeze=False)
     axes_list = [axes[r, 0] for r in range(n_rows)]
 
     # Robust scale using post-injection wave propagation
@@ -951,29 +1308,117 @@ def save_wavefield_and_rtm_gif(
     cbar = fig.colorbar(im_bg, cax=cbar_ax, orientation='horizontal')
     cbar.set_label('Velocity (m/s)', fontsize=9.0)
 
-    pil_frames = []
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if want_mp4 and ffmpeg_bin is None:
+        print("Advertencia: 'ffmpeg' no encontrado; exportando animación en formato GIF.")
+        want_mp4 = False
+        want_gif = True
+
+    proc = None
+    mp4_path = f"{stem}.mp4"
+    gif_path = f"{stem}.gif"
+    out_paths: List[str] = []
+    pil_frames = [] if want_gif else None
+
     for i in range(len(wave_frames)):
         im_wave.set_data(wave_frames[i])
         time_txt.set_text(f"t = {float(wave_times[i]):.2f} s")
         if im_rtm is not None:
             im_rtm.set_data(rtm_buildup_frames[i])
         fig.canvas.draw()
-        rgba = np.asarray(fig.canvas.buffer_rgba())
-        pil_frames.append(Image.fromarray(rgba[..., :3].copy()).quantize(colors=128))
+        rgb = np.asarray(fig.canvas.buffer_rgba())[..., :3]
+        h_px, w_px, _ = rgb.shape
+        even_h = h_px - (h_px % 2)
+        even_w = w_px - (w_px % 2)
+        rgb_even = np.ascontiguousarray(rgb[:even_h, :even_w, :])
+
+        if want_mp4:
+            if proc is None:
+                n_ff_threads = str(int(os.environ.get("OMP_NUM_THREADS", "14")))
+                proc = subprocess.Popen(
+                    [
+                        ffmpeg_bin, "-y", "-loglevel", "error",
+                        "-f", "rawvideo", "-vcodec", "rawvideo",
+                        "-s", f"{even_w}x{even_h}", "-pix_fmt", "rgb24",
+                        "-r", str(fps), "-i", "-",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-crf", "17", "-preset", "medium", "-threads", n_ff_threads,
+                        "-movflags", "+faststart",
+                        mp4_path,
+                    ],
+                    stdin=subprocess.PIPE,
+                )
+            repeat = 12 if i == len(wave_frames) - 1 else 1
+            raw_bytes = rgb_even.tobytes()
+            for _ in range(repeat):
+                proc.stdin.write(raw_bytes)
+
+        if want_gif and pil_frames is not None:
+            img_pil = Image.fromarray(rgb_even)
+            if render_dpi > 110:
+                img_pil = img_pil.resize((874, 674), Image.Resampling.LANCZOS)
+            pil_frames.append(img_pil.quantize(colors=128))
 
     plt.close(fig)
 
-    frame_ms = max(40, int(round(1000.0 / fps)))
-    durations = [frame_ms] * len(pil_frames)
-    if durations:
-        durations[-1] = 1200  # Pause on final completed frame
+    if want_mp4 and proc is not None:
+        proc.stdin.close()
+        rc = proc.wait()
+        if rc == 0:
+            print(f"Saved animated MP4 to {mp4_path} ({len(wave_frames)} unique frames @ {fps} fps, {even_w}x{even_h})")
+            out_paths.append(mp4_path)
+        else:
+            raise RuntimeError(f"ffmpeg failed with exit code {rc} creating {mp4_path}")
 
-    pil_frames[0].save(
-        save_path,
-        save_all=True,
-        append_images=pil_frames[1:],
-        duration=durations,
-        loop=0,
-        optimize=False,
+    if want_gif and pil_frames:
+        frame_ms = max(40, int(round(1000.0 / fps)))
+        durations = [frame_ms] * len(pil_frames)
+        durations[-1] = 1200
+        pil_frames[0].save(
+            gif_path,
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=durations,
+            loop=0,
+            optimize=False,
+        )
+        print(f"Saved animated GIF to {gif_path} ({len(pil_frames)} frames)")
+        out_paths.append(gif_path)
+
+    return out_paths
+
+
+def save_wavefield_and_rtm_gif(
+    wave_frames: np.ndarray,
+    wave_times: np.ndarray,
+    true_vel: np.ndarray,
+    fault_mask: np.ndarray,
+    dx: float,
+    dz: float,
+    source_ix: int,
+    source_iz: int,
+    save_path: str,
+    solver_label: str,
+    fault_label: str = "Falla supuesta",
+    source_label: str = "Fuente virtual",
+    rtm_buildup_frames: Optional[np.ndarray] = None,
+    fps: int = 10,
+):
+    """Backward-compatible wrapper defaulting to GIF unless fmt is passed via save_wavefield_and_rtm_animation."""
+    save_wavefield_and_rtm_animation(
+        wave_frames=wave_frames,
+        wave_times=wave_times,
+        true_vel=true_vel,
+        fault_mask=fault_mask,
+        dx=dx,
+        dz=dz,
+        source_ix=source_ix,
+        source_iz=source_iz,
+        save_prefix_or_path=save_path,
+        solver_label=solver_label,
+        fault_label=fault_label,
+        source_label=source_label,
+        rtm_buildup_frames=rtm_buildup_frames,
+        fps=fps,
+        fmt="gif",
     )
-    print(f"Saved animated GIF to {save_path} ({len(pil_frames)} frames)")

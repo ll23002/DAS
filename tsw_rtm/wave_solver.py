@@ -5,6 +5,8 @@ and 2D Acoustic wave propagation and reverse-time migration.
 """
 
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_var, "14")
 import ctypes
 import numpy as np
 from dataclasses import dataclass
@@ -17,6 +19,14 @@ if not os.path.exists(_lib_path):
     raise FileNotFoundError(f"Shared library not found at {_lib_path}. Please compile libwave2d.so first.")
 
 _lib = ctypes.CDLL(_lib_path)
+
+_lib.set_omp_threads.argtypes = [ctypes.c_int]
+_lib.set_omp_threads.restype = None
+_lib.get_omp_max_threads.argtypes = []
+_lib.get_omp_max_threads.restype = ctypes.c_int
+
+_DEFAULT_THREADS = int(os.environ.get("OMP_NUM_THREADS", "14"))
+_lib.set_omp_threads(_DEFAULT_THREADS)
 
 # Declare C function signatures
 _lib.acoustic_2d_step.argtypes = [
@@ -83,18 +93,28 @@ def ricker_wavelet(f0: float, dt: float, t_length: float) -> Tuple[np.ndarray, n
 
 def _build_elastic_params(
     vs_model: np.ndarray,
-    vp_vs_ratio: float = 1.73
+    vp_vs_ratio: float = 1.73,
+    vp_model: Optional[np.ndarray] = None,
+    rho_model: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Computes Lame parameters (lambda, mu) and staggered buoyancies (1/rho) from Vs(x, z),
-    assuming Vp/Vs ~ 1.73 and Gardner density relation (rho = 310 * Vp^0.25) as in Li et al. (2020).
+    using explicit 2D Vp(x, z) and rho(x, z) when provided (e.g. calibrated from borehole
+    data) or falling back to constant Vp/Vs and Gardner's relation.
     """
     vs = np.maximum(vs_model.astype(np.float32), 100.0)
-    vp = vs * np.float32(vp_vs_ratio)
-    rho = (310.0 * (vp ** 0.25)).astype(np.float32)
+    if vp_model is not None:
+        vp = np.maximum(vp_model.astype(np.float32), vs * np.float32(1.42))
+    else:
+        vp = vs * np.float32(vp_vs_ratio)
+
+    if rho_model is not None:
+        rho = np.maximum(rho_model.astype(np.float32), 500.0)
+    else:
+        rho = (310.0 * (vp ** 0.25)).astype(np.float32)
 
     mu = (rho * vs * vs).astype(np.float32)
-    lam = (rho * (vp * vp - 2.0 * vs * vs)).astype(np.float32)
+    lam = np.maximum(rho * (vp * vp - 2.0 * vs * vs), 0.0).astype(np.float32)
 
     buo_x = np.empty_like(rho)
     buo_x[:, :-1] = 2.0 / (rho[:, :-1] + rho[:, 1:])
@@ -160,15 +180,16 @@ class WaveSolver2D:
         self,
         max_vs: float,
         vp_vs_ratio: float = 1.73,
-        target_cfl: float = 0.48
+        target_cfl: float = 0.48,
+        max_vp: Optional[float] = None,
     ) -> Tuple[int, float, float]:
         """Computes temporal substepping factor so Vp stays CFL-stable in the elastic P-SV solver."""
-        max_vp = float(max_vs) * float(vp_vs_ratio)
+        eff_max_vp = float(max_vp) if max_vp is not None else float(max_vs) * float(vp_vs_ratio)
         inv_ds = np.sqrt(1.0 / (self.dx ** 2) + 1.0 / (self.dz ** 2))
-        cfl_base = max_vp * self.dt * inv_ds
+        cfl_base = eff_max_vp * self.dt * inv_ds
         substeps = max(1, int(np.ceil(cfl_base / target_cfl)))
         dt_el = self.dt / substeps
-        cfl_p = max_vp * dt_el * inv_ds
+        cfl_p = eff_max_vp * dt_el * inv_ds
         return substeps, float(dt_el), float(cfl_p)
 
     def check_stability_elastic(
@@ -176,11 +197,15 @@ class WaveSolver2D:
         max_vs: float,
         min_vs: float,
         max_freq: float,
-        vp_vs_ratio: float = 1.73
+        vp_vs_ratio: float = 1.73,
+        max_vp: Optional[float] = None,
+        rayleigh_ratio: float = 0.92,
     ) -> Tuple[bool, str]:
         """Validates P-wave CFL (with substepping) and S-wave wavelength sampling for elastic solver."""
-        substeps, dt_el, cfl_p = self.compute_elastic_substeps(max_vs, vp_vs_ratio=vp_vs_ratio)
-        grid_pts_per_wl = (0.92 * min_vs / max_freq) / max(self.dx, self.dz)
+        substeps, dt_el, cfl_p = self.compute_elastic_substeps(
+            max_vs, vp_vs_ratio=vp_vs_ratio, max_vp=max_vp
+        )
+        grid_pts_per_wl = (rayleigh_ratio * min_vs / max_freq) / max(self.dx, self.dz)
         msg = (
             f"Elastic P-SV substeps={substeps} (dt_el={dt_el:.5f} s, CFL_P={cfl_p:.3f} < 0.606). "
             f"Grid pts per min Rayleigh wl: {grid_pts_per_wl:.1f}."
@@ -197,15 +222,22 @@ class WaveSolver2D:
         receiver_iz: int = 2,
         save_wavefield: bool = False,
         snapshot_interval: int = 1,
-        vp_vs_ratio: float = 1.73
+        vp_vs_ratio: float = 1.73,
+        vp_model: Optional[np.ndarray] = None,
+        rho_model: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         """
         Runs forward 2D elastic P-SV staggered-grid simulation (Levander, 1988),
         injecting a vertical surface force on vz near z = 0 to excite Rayleigh waves.
         """
         nt = len(source_ts)
-        lam, mu, buo_x, buo_z = _build_elastic_params(velocity_model, vp_vs_ratio=vp_vs_ratio)
-        substeps, dt_el, _ = self.compute_elastic_substeps(float(np.max(velocity_model)), vp_vs_ratio=vp_vs_ratio)
+        lam, mu, buo_x, buo_z = _build_elastic_params(
+            velocity_model, vp_vs_ratio=vp_vs_ratio, vp_model=vp_model, rho_model=rho_model
+        )
+        max_vp = float(np.max(vp_model)) if vp_model is not None else None
+        substeps, dt_el, _ = self.compute_elastic_substeps(
+            float(np.max(velocity_model)), vp_vs_ratio=vp_vs_ratio, max_vp=max_vp
+        )
 
         vx = np.zeros((self.nz, self.nx), dtype=np.float32)
         vz = np.zeros((self.nz, self.nx), dtype=np.float32)
@@ -393,15 +425,22 @@ class WaveSolver2D:
         image_out: np.ndarray,
         snapshot_interval: int = 1,
         vp_vs_ratio: float = 1.73,
-        capture_snap_indices: Optional[Sequence[int]] = None
+        capture_snap_indices: Optional[Sequence[int]] = None,
+        vp_model: Optional[np.ndarray] = None,
+        rho_model: Optional[np.ndarray] = None,
     ) -> Optional[Dict[int, np.ndarray]]:
         """
         Backpropagates time-reversed traces using the 2D elastic P-SV solver and
         correlates vertical particle velocity vz against forward_wavefields.
         """
         nt, n_rec = receiver_data.shape
-        lam, mu, buo_x, buo_z = _build_elastic_params(velocity_model, vp_vs_ratio=vp_vs_ratio)
-        substeps, dt_el, _ = self.compute_elastic_substeps(float(np.max(velocity_model)), vp_vs_ratio=vp_vs_ratio)
+        lam, mu, buo_x, buo_z = _build_elastic_params(
+            velocity_model, vp_vs_ratio=vp_vs_ratio, vp_model=vp_model, rho_model=rho_model
+        )
+        max_vp = float(np.max(vp_model)) if vp_model is not None else None
+        substeps, dt_el, _ = self.compute_elastic_substeps(
+            float(np.max(velocity_model)), vp_vs_ratio=vp_vs_ratio, max_vp=max_vp
+        )
 
         vx = np.zeros((self.nz, self.nx), dtype=np.float32)
         vz = np.zeros((self.nz, self.nx), dtype=np.float32)

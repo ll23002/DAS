@@ -67,6 +67,10 @@ class TSWRTMEngine:
         receiver_iz: int = 2,
         snapshot_interval: int = 2,
         capture_snap_indices: Optional[List[int]] = None,
+        vp_flood_sed: Optional[np.ndarray] = None,
+        vp_flood_rock: Optional[np.ndarray] = None,
+        rho_flood_sed: Optional[np.ndarray] = None,
+        rho_flood_rock: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray, Optional[dict], int]:
         if self.solver_type == "elastico":
             _, fwd_snaps = self.solver.forward_propagate_elastic(
@@ -78,6 +82,8 @@ class TSWRTMEngine:
                 receiver_iz=receiver_iz,
                 save_wavefield=True,
                 snapshot_interval=snapshot_interval,
+                vp_model=vp_flood_sed,
+                rho_model=rho_flood_sed,
             )
             illumination = np.sum(fwd_snaps ** 2, axis=0) * (self.solver.dt * snapshot_interval)
             shot_image = np.zeros((self.solver.nz, self.solver.nx), dtype=np.float32)
@@ -90,6 +96,8 @@ class TSWRTMEngine:
                 image_out=shot_image,
                 snapshot_interval=snapshot_interval,
                 capture_snap_indices=capture_snap_indices,
+                vp_model=vp_flood_rock,
+                rho_model=rho_flood_rock,
             )
         else:
             _, fwd_snaps = self.solver.forward_propagate_acoustic(
@@ -152,6 +160,10 @@ class TSWRTMEngine:
         snapshot_interval: int = 2,
         mute_sponge: bool = True,
         record_buildup_frames: int = 0,
+        vp_flood_sed: Optional[np.ndarray] = None,
+        vp_flood_rock: Optional[np.ndarray] = None,
+        rho_flood_sed: Optional[np.ndarray] = None,
+        rho_flood_rock: Optional[np.ndarray] = None,
     ) -> RTMResult:
         """
         Runs multi-shot TSW-RTM and stacks the results.
@@ -190,6 +202,10 @@ class TSWRTMEngine:
                 receiver_iz=receiver_iz,
                 snapshot_interval=snapshot_interval,
                 capture_snap_indices=req_bwd,
+                vp_flood_sed=vp_flood_sed,
+                vp_flood_rock=vp_flood_rock,
+                rho_flood_sed=rho_flood_sed,
+                rho_flood_rock=rho_flood_rock,
             )
 
             stacked_image += shot_img

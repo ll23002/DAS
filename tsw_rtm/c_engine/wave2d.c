@@ -295,3 +295,13 @@ void build_cerjan_sponge(
         }
     }
 }
+
+void set_omp_threads(int n_threads) {
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+}
+
+int get_omp_max_threads(void) {
+    return omp_get_max_threads();
+}

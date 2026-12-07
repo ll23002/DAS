@@ -1,6 +1,27 @@
+from dataclasses import dataclass
+from typing import Optional
+
 import numpy as np
 from scipy.interpolate import interp1d, PchipInterpolator
 from scipy.ndimage import gaussian_filter1d
+from scipy.optimize import brentq, least_squares
+
+
+@dataclass
+class RayleighInversionResult:
+    edges_m: np.ndarray
+    vs_layers_ms: np.ndarray
+    vp_layers_ms: np.ndarray
+    rho_layers_kgm3: np.ndarray
+    z_grid_m: np.ndarray
+    vs_grid_ms: np.ndarray
+    f_eval: np.ndarray
+    c_m0_ms: np.ndarray
+    c_m1_ms: np.ndarray
+    rms_misfit_ms: float
+    f_fit_min_hz: float
+    f_fit_max_hz: float
+    rms_rel_pct: float = float("nan")
 
 
 def compute_kf_grid(
@@ -82,12 +103,13 @@ def extract_dispersion_and_1d_profile(
     dx_m: float = 5.0,
     aperture_m: float = None,
     picks_out: dict = None,
+    cr_vs_ratio: float = 0.92,
 ):
     """
     Extracts fundamental normal-dispersion curve v_phase(f) (dv/df <= 0) after
     suppressing stationary non-dispersive aerial-cable waveguide modes, and maps
     frequencies to a smooth monotonic 1D Vs(z) profile via PCHIP interpolation.
-    z approx lambda / 2 = v / (2 * f), Vs approx v_phase / 0.92.
+    z approx lambda / 2 = v / (2 * f), Vs approx v_phase / cr_vs_ratio.
     Returns (v_curve_kms, z_grid, vs_kms_profile, z_min_resolved, z_max_resolved).
     """
     z_grid = np.linspace(0.0, depth_max_m, 200)
@@ -188,11 +210,12 @@ def extract_dispersion_and_1d_profile(
         path_idx[bi] = ptr[bi + 1, path_idx[bi + 1]]
 
     v_bins = v_kms[path_idx].astype(np.float64)
+    ratio = float(cr_vs_ratio) if cr_vs_ratio > 0 else 0.92
     v_mono = np.minimum.accumulate(v_bins)
     if picks_out is not None:
         # Picas crudas (sin suavizado ni interpolación): una por banda de frecuencia
         zp = (v_mono * 1000.0) / (2.0 * bf)
-        vp = v_mono / 0.92
+        vp = v_mono / ratio
         okp = (zp > 0.0) & (zp <= depth_max_m * 1.5) & (vp >= 0.1) & (vp <= 4.5)
         picks_out['z_m'] = zp[okp][::-1]
         picks_out['vs_ms'] = (vp[okp] * 1000.0)[::-1]
@@ -203,7 +226,7 @@ def extract_dispersion_and_1d_profile(
 
     # Map tracked normal-dispersion curve to depth and shear velocity
     z_raw = (v_mono * 1000.0) / (2.0 * bf)
-    vs_raw = v_mono / 0.92
+    vs_raw = v_mono / ratio
     z_inc = z_raw[::-1]
     vs_inc = vs_raw[::-1]
 
@@ -357,3 +380,332 @@ def compute_fs_spectrum(
         p_fs[:, i] = f_interp(target_k)
 
     return p_fs, f_sel, s_skm
+
+
+_COMPOUND_PAIRS = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+
+
+def _trig_scaled_layer(c_vec: np.ndarray, vel: float, kh: np.ndarray):
+    """Computes overflow-free scaled hyperbolic/trigonometric terms for P or S waves."""
+    arg2 = 1.0 - (c_vec / vel) ** 2
+    C = np.empty_like(c_vec)
+    Sr = np.empty_like(c_vec)
+    scale = np.ones_like(c_vec)
+
+    ev = arg2 >= 0.0
+    if np.any(ev):
+        r = np.sqrt(arg2[ev])
+        th = kh[ev] * r
+        e2 = np.exp(-2.0 * th)
+        C[ev] = 0.5 * (1.0 + e2)
+        sm = th < 1e-4
+        sr = np.empty_like(r)
+        ns = ~sm
+        if np.any(ns):
+            sr[ns] = 0.5 * (1.0 - e2[ns]) / r[ns]
+        if np.any(sm):
+            sr[sm] = np.exp(-th[sm]) * kh[ev][sm] * (1.0 + th[sm] ** 2 / 6.0)
+        Sr[ev] = sr
+        scale[ev] = np.exp(-th)
+
+    osc = ~ev
+    if np.any(osc):
+        rp = np.sqrt(-arg2[osc])
+        th = kh[osc] * rp
+        C[osc] = np.cos(th)
+        sm = th < 1e-4
+        sr = np.empty_like(rp)
+        ns = ~sm
+        if np.any(ns):
+            sr[ns] = np.sin(th[ns]) / rp[ns]
+        if np.any(sm):
+            sr[sm] = kh[osc][sm] * (1.0 - th[osc][sm] ** 2 / 6.0)
+        Sr[osc] = sr
+        scale[osc] = 1.0
+
+    return C, Sr, arg2, scale
+
+
+def _wedge_self_4x4(M: np.ndarray) -> np.ndarray:
+    W = np.empty((6, 6, M.shape[2]), dtype=np.float64)
+    for ci, (p, q) in enumerate(_COMPOUND_PAIRS):
+        for ri, (ra, rb) in enumerate(_COMPOUND_PAIRS):
+            W[ri, ci] = M[ra, p] * M[rb, q] - M[ra, q] * M[rb, p]
+    return W
+
+
+def _wedge_cross_4x4(M1: np.ndarray, M2: np.ndarray) -> np.ndarray:
+    W = np.empty((6, 6, M1.shape[2]), dtype=np.float64)
+    for ci, (p, q) in enumerate(_COMPOUND_PAIRS):
+        for ri, (ra, rb) in enumerate(_COMPOUND_PAIRS):
+            W[ri, ci] = (
+                M1[ra, p] * M2[rb, q] - M1[ra, q] * M2[rb, p]
+                + M2[ra, p] * M1[rb, q] - M2[ra, q] * M1[rb, p]
+            )
+    return W
+
+
+def rayleigh_dispersion_determinant(
+    c_arr: np.ndarray,
+    freq: float,
+    h: np.ndarray,
+    vs: np.ndarray,
+    vp: np.ndarray,
+    rho: np.ndarray,
+) -> np.ndarray:
+    """
+    Evaluates the normalized Rayleigh-wave secular determinant across phase velocities c_arr
+    using an analytical zero-cancellation compound (delta-matrix) propagator (Dunkin 1965 /
+    Buchen & Ben-Hador 1996) capable of arbitrary layered models including low-velocity zones.
+    """
+    c = np.atleast_1d(np.asarray(c_arr, dtype=np.float64))
+    k = (2.0 * np.pi * float(freq)) / c
+    n_layers = len(vs)
+
+    aN, bN, rN = float(vp[-1]), float(vs[-1]), float(rho[-1])
+    rNv = np.sqrt(np.maximum(1.0 - (c / aN) ** 2, 0.0))
+    sNv = np.sqrt(np.maximum(1.0 - (c / bN) ** 2, 0.0))
+    muN = rN * bN ** 2
+    tN = 2.0 - (c / bN) ** 2
+
+    vP = np.array([-np.ones_like(c), -rNv, muN * tN, 2.0 * muN * rNv])
+    vS = np.array([sNv, np.ones_like(c), -2.0 * muN * sNv, -muN * tN])
+    X = np.empty((6, len(c)), dtype=np.float64)
+    for ri, (i, j) in enumerate(_COMPOUND_PAIRS):
+        X[ri] = vP[i] * vS[j] - vP[j] * vS[i]
+    X /= np.max(np.abs(X), axis=0, keepdims=True) + 1e-300
+
+    Z = np.zeros_like(c)
+    for m in range(n_layers - 2, -1, -1):
+        a, b, r0 = float(vp[m]), float(vs[m]), float(rho[m])
+        mu = r0 * b ** 2
+        rc2 = r0 * c ** 2
+        t = 2.0 - (c / b) ** 2
+        Ca, Sar, r2, sa = _trig_scaled_layer(c, a, k * float(h[m]))
+        Cb, Sbr, s2, sb = _trig_scaled_layer(c, b, k * float(h[m]))
+
+        mt = mu * t
+        mut2 = mt ** 2
+        m2t = 2.0 * (mu ** 2) * t
+        fm2 = 4.0 * (mu ** 2)
+        O = np.ones_like(c)
+
+        Ea = np.array([
+            [2.0 * mu * O, Z, O, Z],
+            [Z, -mt, Z, -O],
+            [-m2t, Z, -mt, Z],
+            [Z, m2t, Z, 2.0 * mu * O],
+        ]) / rc2
+        Oa = np.array([
+            [Z, -mt, Z, -O],
+            [2.0 * mu * r2, Z, r2, Z],
+            [Z, mut2, Z, mt],
+            [-fm2 * r2, Z, -2.0 * mu * r2, Z],
+        ]) / rc2
+        Eb = np.array([
+            [-mt, Z, -O, Z],
+            [Z, 2.0 * mu * O, Z, O],
+            [m2t, Z, 2.0 * mu * O, Z],
+            [Z, -m2t, Z, -mt],
+        ]) / rc2
+        Ob = np.array([
+            [Z, 2.0 * mu * s2, Z, s2],
+            [-mt, Z, -O, Z],
+            [Z, -fm2 * s2, Z, -2.0 * mu * s2],
+            [mut2, Z, mt, Z],
+        ]) / rc2
+
+        Pa_s = Ca * Ea + Sar * Oa
+        Pb_s = Cb * Eb + Sbr * Ob
+        C_op = (sa * sb)[None, None, :] * (_wedge_self_4x4(Ea) + _wedge_self_4x4(Eb)) + _wedge_cross_4x4(Pa_s, Pb_s)
+        X = np.einsum("ijk,jk->ik", C_op, X)
+        X /= np.max(np.abs(X), axis=0, keepdims=True) + 1e-300
+
+    return X[5]
+
+
+def compute_rayleigh_dispersion_curves(
+    freqs: np.ndarray,
+    h: np.ndarray,
+    vs: np.ndarray,
+    vp: np.ndarray,
+    rho: np.ndarray,
+    n_modes: int = 2,
+    c_min: Optional[float] = None,
+    c_max: Optional[float] = None,
+    nc: int = 240,
+) -> np.ndarray:
+    """
+    Computes Rayleigh-wave phase velocity curves M0..M(n_modes-1) at frequencies freqs (Hz).
+    Returns array of shape (n_modes, len(freqs)) with NaN where higher modes are cut off.
+    """
+    freqs_arr = np.asarray(freqs, dtype=np.float64)
+    vs_arr = np.asarray(vs, dtype=np.float64)
+    vp_arr = np.asarray(vp, dtype=np.float64)
+    rho_arr = np.asarray(rho, dtype=np.float64)
+    h_arr = np.asarray(h, dtype=np.float64)
+
+    lo = float(c_min) if c_min is not None else max(60.0, 0.85 * float(np.min(vs_arr)))
+    hi = float(c_max) if c_max is not None else 0.996 * float(vs_arr[-1])
+    if hi <= lo:
+        return np.full((n_modes, len(freqs_arr)), np.nan, dtype=np.float64)
+
+    c_grid = np.linspace(lo, hi, int(nc), dtype=np.float64)
+    out = np.full((n_modes, len(freqs_arr)), np.nan, dtype=np.float64)
+
+    for fi, fval in enumerate(freqs_arr):
+        if fval <= 0.0:
+            continue
+        det = rayleigh_dispersion_determinant(c_grid, float(fval), h_arr, vs_arr, vp_arr, rho_arr)
+        found = 0
+        for ci in range(len(c_grid) - 1):
+            d0, d1 = det[ci], det[ci + 1]
+            if not (np.isfinite(d0) and np.isfinite(d1)):
+                continue
+            if d0 == 0.0:
+                root = c_grid[ci]
+            elif d0 * d1 < 0.0:
+                try:
+                    root = brentq(
+                        lambda cv: float(rayleigh_dispersion_determinant(np.array([cv]), float(fval), h_arr, vs_arr, vp_arr, rho_arr)[0]),
+                        c_grid[ci], c_grid[ci + 1], xtol=1e-2, maxiter=24,
+                    )
+                except ValueError:
+                    root = 0.5 * (c_grid[ci] + c_grid[ci + 1])
+            else:
+                continue
+            out[found, fi] = root
+            found += 1
+            if found >= n_modes:
+                break
+
+    return out
+
+
+def invert_rayleigh_dispersion_1d(
+    freqs_obs: np.ndarray,
+    c_obs_ms: np.ndarray,
+    depth_max_m: float = 1000.0,
+    use_borehole_prior: bool = True,
+    f_fit_min_hz: float = 1.8,
+    f_fit_max_hz: float = 14.5,
+) -> RayleighInversionResult:
+    """
+    Runs damped nonlinear least-squares inversion of Rayleigh-wave phase velocity dispersion
+    allowing real velocity inversions (LVZs), anchored in the top 50 m to the Acajutla
+    Down-Hole borehole measurements when use_borehole_prior=True.
+    """
+    from .borehole import borehole_prior_layers
+
+    f_obs = np.asarray(freqs_obs, dtype=np.float64)
+    c_obs = np.asarray(c_obs_ms, dtype=np.float64)
+    valid = np.isfinite(f_obs) & np.isfinite(c_obs) & (f_obs >= f_fit_min_hz) & (f_obs <= f_fit_max_hz)
+    if int(np.sum(valid)) < 4:
+        valid = np.isfinite(f_obs) & np.isfinite(c_obs) & (f_obs >= 1.2)
+
+    f_v = f_obs[valid]
+    c_v = c_obs[valid]
+    if len(f_v) > 10:
+        idx_sub = np.unique(np.linspace(0, len(f_v) - 1, 10, dtype=int))
+        f_fit = f_v[idx_sub]
+        c_fit = c_v[idx_sub]
+    else:
+        f_fit, c_fit = f_v, c_v
+
+    # Layer parameterization: 5 shallow borehole strata (0-50 m) + 6 deep strata (50-1000 m)
+    if use_borehole_prior:
+        h_bh, vs_bh, vp_bh, rho_bh = borehole_prior_layers()
+    else:
+        h_bh = np.array([3.0, 7.0, 12.0, 13.0, 15.0], dtype=np.float64)
+        vs_bh = np.array([650.0, 780.0, 880.0, 960.0, 1060.0], dtype=np.float64)
+        vp_bh = vs_bh * 2.2
+        rho_bh = np.array([2100.0, 2250.0, 2320.0, 2360.0, 2400.0], dtype=np.float64)
+
+    h_deep = np.array([20.0, 60.0, 90.0, 130.0, 200.0], dtype=np.float64)  # 50->70, 70->130, 130->220, 220->350, 350->550, >550
+    h = np.concatenate([h_bh, h_deep])
+    edges = np.concatenate([[0.0], np.cumsum(h), [depth_max_m]])
+
+    # Initialize deep Vs from observed lambda/2 mapping interpolated at layer midpoints
+    z_obs = c_v / (2.0 * f_v)
+    vs_obs_est = c_v / (0.941 if use_borehole_prior else 0.92)
+    order = np.argsort(z_obs)
+    z_mids = 0.5 * (edges[len(h_bh):-1] + edges[len(h_bh) + 1:])
+    vs_deep_init = np.interp(z_mids, z_obs[order], vs_obs_est[order])
+    # Allow 50-70 m tuff/alluvial LVZ beneath s3a avalanche
+    if use_borehole_prior:
+        vs_deep_init[0] = min(float(vs_deep_init[0]), 980.0)
+    vs_init = np.concatenate([vs_bh, vs_deep_init])
+
+    vp_vs_deep = np.array([2.25, 2.05, 1.95, 1.88, 1.85, 1.85], dtype=np.float64)
+    rho_deep = np.array([2320.0, 2400.0, 2460.0, 2500.0, 2540.0, 2580.0], dtype=np.float64)
+    vp_vs_bh = vp_bh / vs_bh
+    vp_vs_all = np.concatenate([vp_vs_bh, vp_vs_deep])
+    rho_all = np.concatenate([rho_bh, rho_deep])
+
+    lb = np.concatenate([0.80 * vs_bh if use_borehole_prior else np.full(5, 120.0), np.array([620.0, 900.0, 1200.0, 1400.0, 1600.0, 1750.0])])
+    ub = np.concatenate([1.25 * vs_bh if use_borehole_prior else np.full(5, 2800.0), np.array([2200.0, 2600.0, 3000.0, 3300.0, 3600.0, 3800.0])])
+    vs_init = np.clip(vs_init, lb * 1.01, ub * 0.99)
+
+    sigma_prior = np.concatenate([
+        np.full(5, 0.08 if use_borehole_prior else 0.40),
+        np.array([0.30, 0.30, 0.30, 0.30, 0.35, 0.35]),
+    ])
+    x0 = np.log(vs_init)
+    x_prior = np.log(vs_init)
+
+    # Weight fundamental dispersion heavily on 1.8-14 Hz
+    w_freq = np.where(f_fit <= 10.0, 1.0, 0.65)
+    scale_data = 80.0
+
+    c_search_min = max(350.0, 0.50 * float(np.min(c_fit))) if use_borehole_prior else 120.0
+
+    def residual(log_vs):
+        vs_cur = np.exp(log_vs)
+        vp_cur = vs_cur * vp_vs_all
+        curves = compute_rayleigh_dispersion_curves(
+            f_fit, h, vs_cur, vp_cur, rho_all, n_modes=1, c_min=c_search_min, nc=75
+        )
+        m0 = curves[0]
+        # Replace any missing/out-of-range point with penalized mismatch
+        m0 = np.where(np.isfinite(m0), m0, 0.90 * vs_cur[-1])
+        res_d = w_freq * (m0 - c_fit) / scale_data
+        res_m = (log_vs - x_prior) / sigma_prior
+        # Second-difference smoothness only over deep resolved layers >= 70 m
+        res_s = 1.4 * np.diff(log_vs[6:], n=2)
+        return np.concatenate([res_d, res_m, res_s])
+
+    sol = least_squares(
+        residual, x0, bounds=(np.log(lb), np.log(ub)),
+        method="trf", diff_step=0.015, max_nfev=12, ftol=3e-3, xtol=3e-3,
+    )
+    vs_opt = np.exp(sol.x)
+    vp_opt = vs_opt * vp_vs_all
+
+    f_eval = np.geomspace(max(1.2, float(np.min(f_v))), min(50.0, float(np.max(f_obs[np.isfinite(c_obs)]))), 40)
+    curves_eval = compute_rayleigh_dispersion_curves(
+        f_eval, h, vs_opt, vp_opt, rho_all, n_modes=2, c_min=110.0, nc=220
+    )
+    m0_fit = np.interp(f_fit, f_eval, curves_eval[0])
+    ok_rms = np.isfinite(m0_fit)
+    rms = float(np.sqrt(np.mean((m0_fit[ok_rms] - c_fit[ok_rms]) ** 2))) if np.any(ok_rms) else float("nan")
+    mean_c_fit = float(np.mean(c_fit[ok_rms])) if np.any(ok_rms) else float("nan")
+    rms_rel = float(100.0 * rms / mean_c_fit) if (np.isfinite(rms) and np.isfinite(mean_c_fit) and mean_c_fit > 0.0) else float("nan")
+
+    z_grid = np.linspace(0.0, depth_max_m, 2001)
+    vs_grid = layered_to_grid(edges, vs_opt, z_grid)
+
+    return RayleighInversionResult(
+        edges_m=edges,
+        vs_layers_ms=vs_opt,
+        vp_layers_ms=vp_opt,
+        rho_layers_kgm3=rho_all,
+        z_grid_m=z_grid,
+        vs_grid_ms=vs_grid,
+        f_eval=f_eval,
+        c_m0_ms=curves_eval[0],
+        c_m1_ms=curves_eval[1],
+        rms_misfit_ms=rms,
+        f_fit_min_hz=float(np.min(f_fit)),
+        f_fit_max_hz=float(np.max(f_fit)),
+        rms_rel_pct=rms_rel,
+    )

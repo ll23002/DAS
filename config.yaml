@@ -1,22 +1,26 @@
-
-
 # Qué procesar: real (datos de fibra óptica), sintetico (modelos de prueba) o ambos
 modo: [real, sintetico]
 
 real:
-  datos: ./StrainRate/2026-09-30/08/   # carpeta con los archivos .h5 (o un solo archivo .h5)
+  datos: ./Sismos/sismo1/   # carpeta con los archivos .h5 (o un solo archivo .h5)
   resultados: resultados/real             # carpeta donde se guardan figuras y tablas
   max_archivos: null                      # null = usar todos; o un número para usar solo los primeros
 
   cable:
-    canal_inicial: 0                   # primer canal (punto del cable) a analizar
-    num_canales: 3000                      # cuántos canales analizar
+    canal_inicial: 50                    # evita bobina y codos iniciales de S/E Acajutla (ch 0-85)
+    num_canales: 1500                     # cuántos canales analizar (tramo recto Acajutla-Sonsonate)
+    archivo_geometria: ETESAL_data        # carpeta con shapefiles ETESAL (null para desactivar)
+    corregir_dx_opgw: true                # aplica factor OPGW dx_terreno = dx_fibra / exceso
+
+  pozo:
+    habilitar: true                       # integra Pozo Down-Hole N. 1 Acajutla (0-50 m) y perfil híbrido
+    inversion_dispersion: true            # inversión 1D real de Rayleigh permitiendo inversiones de Vs
 
   filtrado:
     frecuencia_muestreo_hz: 50.0          # frecuencia a la que se reducen los datos
     frecuencia_min_hz: 0.8                # frecuencia mínima de interés
     frecuencia_max_hz: 4.5                # frecuencia máxima de interés
-    frecuencias_ignorar_hz: [60.0,30.0,20.0,10.0]        # frecuencias (Hz) a ignorar en dispersión (ej. [10.0, 20.0, 30.0, 60.0] o [])
+    frecuencias_ignorar_hz: [60.0,30.0,20.0,10.0]  # armónicos eléctricos OPGW (Hz) a ignorar en dispersión
     ancho_banda_ignorar_hz: 0.2           # margen +/- Hz alrededor de cada frecuencia a ignorar
 
   correlacion:
@@ -26,23 +30,28 @@ real:
     offset_forma_onda_km: auto            # distancia de la forma de onda en la figura (auto o un número en km)
 
   filtro_fk:
-    velocidad_min_ms: 800                 # velocidad aparente mínima que se conserva (m/s)
+    velocidad_min_ms: 700                 # velocidad aparente mínima que se conserva (m/s)
     velocidad_max_ms: 3500                # velocidad aparente máxima que se conserva (m/s)
 
   modelo_velocidad:
+    origen_modelo: datos                  # 'datos' (pseudo-2D real pozo+DAS) o 'manual' (dos bloques)
+    ventana_2d_canales: 600               # ancho de ventana deslizante F-V para el modelo pseudo-2D
     num_celdas_profundidad: 120           # celdas del modelo en profundidad
     paso_profundidad_m: 10.0              # tamaño de cada celda en profundidad (m)
-    sedimento_velocidad_ms: 450.0         # velocidad en superficie del sedimento (m/s)
-    sedimento_gradiente: 0.4              # aumento de velocidad con la profundidad (sedimento)
-    roca_velocidad_ms: 2000.0             # velocidad en superficie de la roca (m/s)
-    roca_gradiente: 0.2                   # aumento de velocidad con la profundidad (roca)
-    sedimento_a_la_izquierda: true        # true si el sedimento está a la izquierda de la falla
-    celdas_inundacion: 8                  # celdas de margen alrededor de la falla en la inundación
+    sedimento_velocidad_ms: 850.0         # referencia somera en modo manual (calibrado Acajutla)
+    sedimento_gradiente: 1.5              # gradiente superficial en modo manual (m/s por metro)
+    roca_velocidad_ms: 2300.0             # referencia derecha en modo manual
+    roca_gradiente: 0.4                   # gradiente en roca en modo manual (m/s por metro)
+    vp_vs_sedimento: 2.40                 # razón Vp/Vs medida en Down-Hole (zona saturada bajo NF 28 m)
+    vp_vs_roca: 1.85                      # razón Vp/Vs en basamento profundo
+    densidad_superficie_kgm3: 2350.0      # densidad media medida en el Pozo Down-Hole Acajutla
+    sedimento_a_la_izquierda: true        # true si el bloque somero/lento está a la izquierda
+    celdas_inundacion: 8                  # celdas de margen alrededor del límite en la inundación
 
   migracion:
     tipo_solver: ambos                    # acustico, elastico o ambos
-    generar_gif: true                     # true para generar animaciones .gif de las ondas y migración
-    paso_tiempo_s: 0.0015                 # paso de tiempo de la simulación (s)
+    formato_animacion: mp4                # mp4, gif, ambos o ninguno
+    paso_tiempo_s: 0.0012                 # paso de tiempo de la simulación (s)
     frecuencia_ricker_hz: 2.0             # frecuencia central de la fuente de simulación (Hz)
     celdas_esponja: 20                    # celdas de borde que absorben las ondas
     intervalo_instantaneas: 4             # cada cuántos pasos se guarda una instantánea
@@ -50,7 +59,7 @@ real:
 sintetico:
   resultados: resultados/sintetico        # carpeta donde se guardan las figuras
   tipo_solver: ambos                      # acustico, elastico o ambos
-  generar_gif: true                       # true para generar animaciones .gif de las ondas y migración
+  formato_animacion: mp4                  # mp4, gif, ambos o ninguno
   paso_tiempo_s: 0.002                    # paso de tiempo de la simulación (s)
   duracion_s: 3.5                         # duración de la simulación (s)
   frecuencia_ricker_hz: 2.5               # frecuencia central de la fuente (Hz)
@@ -64,7 +73,6 @@ sintetico:
     celdas_z: 130                         # celdas en profundidad
     paso_x_m: 20.0                        # tamaño de celda horizontal (m)
     paso_z_m: 20.0                        # tamaño de celda en profundidad (m)
-  # Casos a ejecutar. tipo: vertical o inclinada. error_roca: error de velocidad de la roca (0.10 = +10 %)
   casos:
     - {nombre: falla_vertical, tipo: vertical, falla_x: 140}
     - {nombre: falla_inclinada_65, tipo: inclinada, angulo: 65.0, falla_x: 140}

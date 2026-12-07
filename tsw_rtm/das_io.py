@@ -106,8 +106,11 @@ class DASFolderReader:
 
     def __init__(self, folder_path: str, pattern: str = "*.h5"):
         self.folder_path = os.path.abspath(folder_path)
-        search_path = os.path.join(self.folder_path, pattern)
-        self.file_list = sorted(glob.glob(search_path))
+        search_path = os.path.join(self.folder_path, "**", pattern)
+        self.file_list = sorted(
+            glob.glob(search_path, recursive=True),
+            key=lambda p: (os.path.basename(p), p),
+        )
 
         if not self.file_list:
             raise FileNotFoundError(f"No files matching '{pattern}' found in {self.folder_path}")
