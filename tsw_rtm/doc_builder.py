@@ -584,9 +584,7 @@ def build_das_guide_docx(
         p_after.paragraph_format.space_after = Pt(4)
 
     with tempfile.TemporaryDirectory() as tmp_eq_dir:
-        # =========================================================================
         # ARTICLE TITLE BLOCK + BILINGUAL ABSTRACT (PAGE 1)
-        # =========================================================================
         p_kick = doc.add_paragraph()
         p_kick.paragraph_format.space_after = Pt(4)
         rk = p_kick.add_run("MANUSCRITO CIENTÍFICO  |  GEOFÍSICA APLICADA Y SISMOLOGÍA DE ONDAS SUPERFICIALES")
@@ -721,9 +719,7 @@ def build_das_guide_docx(
         )
         _add_paragraph_border_bottom(p_akw, color_hex="94A3B8", sz=6)
 
-        # =========================================================================
         # 1. INTRODUCCIÓN
-        # =========================================================================
         add_section("1. Introducción")
         add_body(
             "La detección acústica distribuida (*Distributed Acoustic Sensing*, **DAS**) convierte cables de fibra óptica existentes en arreglos "
@@ -749,9 +745,7 @@ def build_das_guide_docx(
             "de migración **TSW-RTM acústico y elástico P-SV** calibrado in situ."
         )
 
-        # =========================================================================
         # 2. MARCO GEOLÓGICO Y GEOMETRÍA DAS-OPGW
-        # =========================================================================
         add_section("2. Marco geológico y geometría del arreglo DAS-OPGW")
         add_body(
             "El corredor costero de Acajutla se asienta sobre la facies distal de la **avalancha de escombros del volcán de Santa Ana** "
@@ -815,9 +809,7 @@ def build_das_guide_docx(
             (1.70, 2.40, 2.50),
         )
 
-        # =========================================================================
         # 3. DATOS Y METODOLOGÍA
-        # =========================================================================
         add_section("3. Datos y metodología")
 
         add_subsection("3.1 Preprocesamiento de ruido ambiental y control de calidad OPGW")
@@ -910,9 +902,7 @@ def build_das_guide_docx(
                 f"{stab_txt}, superando en ambos casos el umbral de ≥5 nodos por longitud de onda mínima requerido para suprimir dispersión espuria de malla (Levander, 1988)."
             )
 
-        # =========================================================================
         # 4. RESULTADOS
-        # =========================================================================
         add_section("4. Resultados")
 
         add_subsection("4.1 Control de calidad y diagnóstico físico del cable OPGW")
