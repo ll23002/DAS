@@ -22,6 +22,8 @@ class RayleighInversionResult:
     f_fit_min_hz: float
     f_fit_max_hz: float
     rms_rel_pct: float = float("nan")
+    domain_name: str = "global"
+    vs30_ms: float = float("nan")
 
 
 def compute_kf_grid(
@@ -534,6 +536,8 @@ def compute_rayleigh_dispersion_curves(
     c_min: Optional[float] = None,
     c_max: Optional[float] = None,
     nc: int = 240,
+    xtol: float = 1e-2,
+    max_brent_iter: int = 24,
 ) -> np.ndarray:
     """
     Computes Rayleigh-wave phase velocity curves M0..M(n_modes-1) at frequencies freqs (Hz).
@@ -568,7 +572,7 @@ def compute_rayleigh_dispersion_curves(
                 try:
                     root = brentq(
                         lambda cv: float(rayleigh_dispersion_determinant(np.array([cv]), float(fval), h_arr, vs_arr, vp_arr, rho_arr)[0]),
-                        c_grid[ci], c_grid[ci + 1], xtol=1e-2, maxiter=24,
+                        c_grid[ci], c_grid[ci + 1], xtol=float(xtol), maxiter=int(max_brent_iter),
                     )
                 except ValueError:
                     root = 0.5 * (c_grid[ci] + c_grid[ci + 1])
@@ -589,14 +593,18 @@ def invert_rayleigh_dispersion_1d(
     use_borehole_prior: bool = True,
     f_fit_min_hz: float = 1.8,
     f_fit_max_hz: float = 14.5,
+    domain: str = "global",
+    max_nfev: int = 35,
 ) -> RayleighInversionResult:
     """
     Runs damped nonlinear least-squares inversion of Rayleigh-wave phase velocity dispersion
     allowing real velocity inversions (LVZs), anchored in the top 50 m to the Acajutla
-    Down-Hole borehole measurements when use_borehole_prior=True.
+    Down-Hole borehole measurements when use_borehole_prior=True, or configured for
+    regional domains ('acajutla' or 'sonsonate').
     """
-    from .borehole import borehole_prior_layers
+    from .borehole import borehole_prior_layers, domain_prior_layers
 
+    dom = str(domain).strip().lower()
     f_obs = np.asarray(freqs_obs, dtype=np.float64)
     c_obs = np.asarray(c_obs_ms, dtype=np.float64)
     valid = np.isfinite(f_obs) & np.isfinite(c_obs) & (f_obs >= f_fit_min_hz) & (f_obs <= f_fit_max_hz)
@@ -612,44 +620,66 @@ def invert_rayleigh_dispersion_1d(
     else:
         f_fit, c_fit = f_v, c_v
 
-    # Layer parameterization: 5 shallow borehole strata (0-50 m) + 6 deep strata (50-1000 m)
-    if use_borehole_prior:
-        h_bh, vs_bh, vp_bh, rho_bh = borehole_prior_layers()
-    else:
-        h_bh = np.array([3.0, 7.0, 12.0, 13.0, 15.0], dtype=np.float64)
-        vs_bh = np.array([650.0, 780.0, 880.0, 960.0, 1060.0], dtype=np.float64)
-        vp_bh = vs_bh * 2.2
-        rho_bh = np.array([2100.0, 2250.0, 2320.0, 2360.0, 2400.0], dtype=np.float64)
-
-    h_deep = np.array([20.0, 60.0, 90.0, 130.0, 200.0], dtype=np.float64)  # 50->70, 70->130, 130->220, 220->350, 350->550, >550
-    h = np.concatenate([h_bh, h_deep])
-    edges = np.concatenate([[0.0], np.cumsum(h), [depth_max_m]])
-
-    # Initialize deep Vs from observed lambda/2 mapping interpolated at layer midpoints
     z_obs = c_v / (2.0 * f_v)
-    vs_obs_est = c_v / (0.941 if use_borehole_prior else 0.92)
     order = np.argsort(z_obs)
-    z_mids = 0.5 * (edges[len(h_bh):-1] + edges[len(h_bh) + 1:])
-    vs_deep_init = np.interp(z_mids, z_obs[order], vs_obs_est[order])
-    # Allow 50-70 m tuff/alluvial LVZ beneath s3a avalanche
-    if use_borehole_prior:
-        vs_deep_init[0] = min(float(vs_deep_init[0]), 980.0)
-    vs_init = np.concatenate([vs_bh, vs_deep_init])
 
-    vp_vs_deep = np.array([2.25, 2.05, 1.95, 1.88, 1.85, 1.85], dtype=np.float64)
-    rho_deep = np.array([2320.0, 2400.0, 2460.0, 2500.0, 2540.0, 2580.0], dtype=np.float64)
-    vp_vs_bh = vp_bh / vs_bh
-    vp_vs_all = np.concatenate([vp_vs_bh, vp_vs_deep])
-    rho_all = np.concatenate([rho_bh, rho_deep])
+    if dom in ("acajutla", "sonsonate"):
+        h, vs_template, vp_vs_all, rho_all, lb, ub, sigma_prior = domain_prior_layers(dom)
+        edges = np.concatenate([[0.0], np.cumsum(h), [depth_max_m]])
+        ratio_est = 0.941 if dom == "acajutla" else 0.930
+        vs_obs_est = c_v / ratio_est
+        if dom == "acajutla":
+            n_bh = 5
+            z_mids = 0.5 * (edges[n_bh:-1] + edges[n_bh + 1:])
+            vs_deep_init = np.interp(z_mids, z_obs[order], vs_obs_est[order])
+            vs_deep_init[0] = min(float(vs_deep_init[0]), 980.0)
+            vs_deep_init[1] = min(float(vs_deep_init[1]), 0.92 * float(vs_deep_init[0]))
+            vs_init = np.concatenate([vs_template[:n_bh], vs_deep_init])
+            smooth_start_idx = 7
+            c_search_min = max(300.0, 0.45 * float(np.min(c_fit)))
+        else:
+            z_mids = 0.5 * (edges[:-1] + edges[1:])
+            vs_init = np.interp(z_mids, z_obs[order], vs_obs_est[order])
+            vs_init[4] = min(float(vs_init[4]), 0.85 * float(vs_init[3]))
+            smooth_start_idx = 6
+            c_search_min = max(220.0, 0.45 * float(np.min(c_fit)))
+    else:
+        # Global parameterization: 5 shallow borehole strata (0-50 m) + 6 deep strata (50-1000 m)
+        if use_borehole_prior:
+            h_bh, vs_bh, vp_bh, rho_bh = borehole_prior_layers()
+        else:
+            h_bh = np.array([3.0, 7.0, 12.0, 13.0, 15.0], dtype=np.float64)
+            vs_bh = np.array([650.0, 780.0, 880.0, 960.0, 1060.0], dtype=np.float64)
+            vp_bh = vs_bh * 2.2
+            rho_bh = np.array([2100.0, 2250.0, 2320.0, 2360.0, 2400.0], dtype=np.float64)
 
-    lb = np.concatenate([0.80 * vs_bh if use_borehole_prior else np.full(5, 120.0), np.array([620.0, 900.0, 1200.0, 1400.0, 1600.0, 1750.0])])
-    ub = np.concatenate([1.25 * vs_bh if use_borehole_prior else np.full(5, 2800.0), np.array([2200.0, 2600.0, 3000.0, 3300.0, 3600.0, 3800.0])])
+        h_deep = np.array([20.0, 60.0, 90.0, 130.0, 200.0], dtype=np.float64)  # 50->70, 70->130, 130->220, 220->350, 350->550, >550
+        h = np.concatenate([h_bh, h_deep])
+        edges = np.concatenate([[0.0], np.cumsum(h), [depth_max_m]])
+
+        vs_obs_est = c_v / (0.941 if use_borehole_prior else 0.92)
+        z_mids = 0.5 * (edges[len(h_bh):-1] + edges[len(h_bh) + 1:])
+        vs_deep_init = np.interp(z_mids, z_obs[order], vs_obs_est[order])
+        if use_borehole_prior:
+            vs_deep_init[0] = min(float(vs_deep_init[0]), 980.0)
+        vs_init = np.concatenate([vs_bh, vs_deep_init])
+
+        vp_vs_deep = np.array([2.25, 2.05, 1.95, 1.88, 1.85, 1.85], dtype=np.float64)
+        rho_deep = np.array([2320.0, 2400.0, 2460.0, 2500.0, 2540.0, 2580.0], dtype=np.float64)
+        vp_vs_bh = vp_bh / vs_bh
+        vp_vs_all = np.concatenate([vp_vs_bh, vp_vs_deep])
+        rho_all = np.concatenate([rho_bh, rho_deep])
+
+        lb = np.concatenate([0.80 * vs_bh if use_borehole_prior else np.full(5, 120.0), np.array([620.0, 900.0, 1200.0, 1400.0, 1600.0, 1750.0])])
+        ub = np.concatenate([1.25 * vs_bh if use_borehole_prior else np.full(5, 2800.0), np.array([2200.0, 2600.0, 3000.0, 3300.0, 3600.0, 3800.0])])
+        sigma_prior = np.concatenate([
+            np.full(5, 0.08 if use_borehole_prior else 0.40),
+            np.array([0.30, 0.30, 0.30, 0.30, 0.35, 0.35]),
+        ])
+        smooth_start_idx = 6
+        c_search_min = max(350.0, 0.50 * float(np.min(c_fit))) if use_borehole_prior else 120.0
+
     vs_init = np.clip(vs_init, lb * 1.01, ub * 0.99)
-
-    sigma_prior = np.concatenate([
-        np.full(5, 0.08 if use_borehole_prior else 0.40),
-        np.array([0.30, 0.30, 0.30, 0.30, 0.35, 0.35]),
-    ])
     x0 = np.log(vs_init)
     x_prior = np.log(vs_init)
 
@@ -657,33 +687,35 @@ def invert_rayleigh_dispersion_1d(
     w_freq = np.where(f_fit <= 10.0, 1.0, 0.65)
     scale_data = 80.0
 
-    c_search_min = max(350.0, 0.50 * float(np.min(c_fit))) if use_borehole_prior else 120.0
-
     def residual(log_vs):
         vs_cur = np.exp(log_vs)
         vp_cur = vs_cur * vp_vs_all
         curves = compute_rayleigh_dispersion_curves(
-            f_fit, h, vs_cur, vp_cur, rho_all, n_modes=1, c_min=c_search_min, nc=75
+            f_fit, h, vs_cur, vp_cur, rho_all, n_modes=1, c_min=c_search_min, nc=75,
+            xtol=1.0, max_brent_iter=8,
         )
         m0 = curves[0]
         # Replace any missing/out-of-range point with penalized mismatch
         m0 = np.where(np.isfinite(m0), m0, 0.90 * vs_cur[-1])
         res_d = w_freq * (m0 - c_fit) / scale_data
         res_m = (log_vs - x_prior) / sigma_prior
-        # Second-difference smoothness only over deep resolved layers >= 70 m
-        res_s = 1.4 * np.diff(log_vs[6:], n=2)
-        return np.concatenate([res_d, res_m, res_s])
+        # Second-difference smoothness only over deep resolved layers below borehole depth
+        if len(log_vs) - smooth_start_idx >= 3:
+            res_s = 1.4 * np.diff(log_vs[smooth_start_idx:], n=2)
+            return np.concatenate([res_d, res_m, res_s])
+        return np.concatenate([res_d, res_m])
 
     sol = least_squares(
         residual, x0, bounds=(np.log(lb), np.log(ub)),
-        method="trf", diff_step=0.015, max_nfev=12, ftol=3e-3, xtol=3e-3,
+        method="trf", diff_step=0.015, max_nfev=int(max_nfev), ftol=3e-3, xtol=3e-3,
     )
     vs_opt = np.exp(sol.x)
     vp_opt = vs_opt * vp_vs_all
 
     f_eval = np.geomspace(max(1.2, float(np.min(f_v))), min(50.0, float(np.max(f_obs[np.isfinite(c_obs)]))), 40)
     curves_eval = compute_rayleigh_dispersion_curves(
-        f_eval, h, vs_opt, vp_opt, rho_all, n_modes=2, c_min=110.0, nc=220
+        f_eval, h, vs_opt, vp_opt, rho_all, n_modes=2, c_min=110.0, nc=220,
+        xtol=1e-2, max_brent_iter=24,
     )
     m0_fit = np.interp(f_fit, f_eval, curves_eval[0])
     ok_rms = np.isfinite(m0_fit)
@@ -693,6 +725,7 @@ def invert_rayleigh_dispersion_1d(
 
     z_grid = np.linspace(0.0, depth_max_m, 2001)
     vs_grid = layered_to_grid(edges, vs_opt, z_grid)
+    vs30_inv, _ = compute_vs30(z_grid, vs_grid)
 
     return RayleighInversionResult(
         edges_m=edges,
@@ -708,4 +741,6 @@ def invert_rayleigh_dispersion_1d(
         f_fit_min_hz=float(np.min(f_fit)),
         f_fit_max_hz=float(np.max(f_fit)),
         rms_rel_pct=rms_rel,
+        domain_name=dom,
+        vs30_ms=float(vs30_inv),
     )

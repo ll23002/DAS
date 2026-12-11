@@ -16,11 +16,12 @@ import subprocess
 import matplotlib
 matplotlib.use('Agg')  # Headless backend
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.patches import Patch, Rectangle
 import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 def save_matrix_csv(
@@ -501,53 +502,95 @@ def plot_etesal_cable_map(
     borehole_meta: dict,
     borehole_proj: dict,
     save_path: str = "0_mapa_cable_etesal_pozo.png",
+    projected_wells: Optional[List[dict]] = None,
 ):
     """
-    Plots regional ETESAL OPGW route (Acajutla -> Sonsonate -> Ateos) and local zoom
-    showing substations, towers, bends, active DAS corridor, and Acajutla borehole.
+    Plots regional ETESAL OPGW route (Acajutla -> Sonsonate -> Ateos) and local zooms
+    showing substations, towers, bends, active DAS corridor, and all cataloged wells.
     """
     ch_end = ch_start + num_channels - 1
     lat_act, lon_act, s_act, _ = geom.channel_to_coords(np.arange(ch_start, ch_end + 1))
     _, slack = geom.effective_dx_ground(ch_start, num_channels)
     mean_lat_rad = np.radians(float(np.mean(geom.cable_coords[:, 1])))
     aspect_geo = 1.0 / max(np.cos(mean_lat_rad), 0.2)
+    text_stroke = [pe.withStroke(linewidth=2.5, foreground="white")]
 
-    fig, axes = plt.subplots(1, 2, figsize=(13.6, 5.6))
+    sons_wells = [
+        pw for pw in (projected_wells or [])
+        if pw.get("is_corridor") and pw["well"].role == "corredor_sonsonate"
+    ]
+    acaj_wells = [
+        pw for pw in (projected_wells or [])
+        if pw.get("is_corridor") and pw["well"].role == "corredor_acajutla"
+    ]
+    reg_wells = [
+        pw for pw in (projected_wells or [])
+        if pw["well"].role == "control_regional"
+    ]
+    has_sons_panel = len(sons_wells) > 0
+    ncols = 3 if has_sons_panel else 2
+    fig, axes = plt.subplots(1, ncols, figsize=(17.0 if has_sons_panel else 13.6, 5.7))
 
     # Panel (a): Full ETESAL OPGW corridor
     ax = axes[0]
     ax.plot(geom.cable_coords[:, 0], geom.cable_coords[:, 1], color="#64748b", lw=2.0, label="Cable OPGW ETESAL (52.6 km)")
     ax.plot(lon_act, lat_act, color="#2563eb", lw=3.6, label=f"Tramo activo DAS (ch {ch_start}–{ch_end})")
     if len(geom.towers_lonlat) > 0:
-        ax.scatter(geom.towers_lonlat[:, 0], geom.towers_lonlat[:, 1], marker="^", s=10, color="#94a3b8", alpha=0.55, label=f"Torres corredor ETESAL ({len(geom.towers_lonlat)})")
+        ax.scatter(geom.towers_lonlat[:, 0], geom.towers_lonlat[:, 1], marker="^", s=10, color="#94a3b8", alpha=0.50,
+                   label=f"Torres corredor ETESAL ({len(geom.towers_lonlat)})")
 
-    text_stroke = [pe.withStroke(linewidth=2.5, foreground="white")]
     for idx_s, sub in enumerate(geom.substations):
-        ax.scatter([sub["lon"]], [sub["lat"]], marker="D", s=65, color="#f59e0b", edgecolor="black", zorder=6,
+        ax.scatter([sub["lon"]], [sub["lat"]], marker="D", s=62, color="#f59e0b", edgecolor="black", zorder=6,
                    label="Subestaciones ETESAL" if idx_s == 0 else None)
-        dy_off = 0.008 if idx_s != 1 else -0.012
-        ax.text(sub["lon"], sub["lat"] + dy_off, f"{sub['name']}\n({sub['s_ground_m']/1000:.1f} km)",
-                fontsize=8.0, fontweight="bold", ha="center", va="bottom" if dy_off > 0 else "top",
+        if idx_s == 0:
+            sx, sy, ha_s, va_s = sub["lon"] + 0.008, sub["lat"] - 0.013, "left", "top"
+        elif idx_s == 1:
+            sx, sy, ha_s, va_s = sub["lon"] + 0.020, sub["lat"] - 0.018, "left", "top"
+        else:
+            sx, sy, ha_s, va_s = sub["lon"], sub["lat"] + 0.009, "center", "bottom"
+        ax.text(sx, sy, f"{sub['name']}\n({sub['s_ground_m']/1000:.1f} km)",
+                fontsize=7.4, fontweight="bold", ha=ha_s, va=va_s,
                 path_effects=text_stroke)
 
     bends = geom.detect_bends(15.0)
     if bends:
-        ax.scatter([b["lon"] for b in bends], [b["lat"] for b in bends], marker="o", s=26, color="#ea580c",
+        ax.scatter([b["lon"] for b in bends], [b["lat"] for b in bends], marker="o", s=24, color="#ea580c",
                    alpha=0.85, zorder=5, label=f"Codos >15° ({len(bends)})")
 
-    ax.scatter([borehole_meta["lon"]], [borehole_meta["lat"]], marker="*", s=180, color="#dc2626",
-               edgecolor="black", zorder=8, label="Pozo Down-Hole N.° 1 (Acajutla)")
-    ax.set_aspect(aspect_geo)
-    ax.margins(x=0.06, y=0.16)
-    ax.set_xlabel("Longitud (°W)", fontsize=10.5)
-    ax.set_ylabel("Latitud (°N)", fontsize=10.5)
-    ax.set_title("a) Trazado completo fibra OPGW ETESAL (Acajutla – Ateos)", fontsize=11, fontweight="bold", loc="left")
-    ax.grid(True, linestyle="--", alpha=0.35)
-    ax.legend(loc="lower right", fontsize=7.8, framealpha=0.92)
+    ax.scatter([borehole_meta["lon"]], [borehole_meta["lat"]], marker="*", s=190, color="#dc2626",
+               edgecolor="black", zorder=9, label="Pozo Down-Hole N.° 1 (Acajutla)")
 
-    # Panel (b): Local zoom around S/E Acajutla, coils, bends, and borehole (first 6 km)
+    if acaj_wells:
+        other_acaj = [pw for pw in acaj_wells if pw["well_id"] != "santa_agueda"]
+        if other_acaj:
+            ax.scatter([pw["well"].lon for pw in other_acaj], [pw["well"].lat for pw in other_acaj],
+                       marker="o", s=52, color="#0284c7", edgecolor="black", zorder=8,
+                       label=f"Pozos ANDA Acajutla ({len(other_acaj)})")
+    if sons_wells:
+        ax.scatter([pw["well"].lon for pw in sons_wells], [pw["well"].lat for pw in sons_wells],
+                   marker="s", s=50, color="#7c3aed", edgecolor="black", zorder=8,
+                   label=f"Pozos ANDA Sonsonate/Izalco ({len(sons_wells)})")
+    if reg_wells:
+        ax.scatter([pw["well"].lon for pw in reg_wells], [pw["well"].lat for pw in reg_wells],
+                   marker="P", s=70, color="#475569", edgecolor="black", zorder=8,
+                   label=f"Control regional ({len(reg_wells)})")
+        for pw in reg_wells:
+            w = pw["well"]
+            off = (-12, 10) if w.well_id == "metalio" else (8, 4)
+            ax.annotate(w.short_name, xy=(w.lon, w.lat), xytext=off, textcoords="offset points",
+                        fontsize=7.3, fontweight="bold", color="#334155", path_effects=text_stroke)
+
+    ax.set_aspect(aspect_geo)
+    ax.margins(x=0.08, y=0.17)
+    ax.set_xlabel("Longitud (°W)", fontsize=10.0)
+    ax.set_ylabel("Latitud (°N)", fontsize=10.0)
+    ax.set_title("a) Trazado OPGW ETESAL y red de pozos", fontsize=10.5, fontweight="bold", loc="left")
+    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.legend(loc="lower right", fontsize=7.0, framealpha=0.93)
+
+    # Panel (b): Local zoom around Acajutla (0 - 5.5 km)
     ax_z = axes[1]
-    zoom_m = geom.cable_dist_m <= 6500.0
+    zoom_m = geom.cable_dist_m <= 5500.0
     if np.sum(zoom_m) < 2:
         zoom_m = np.arange(len(geom.cable_dist_m)) < 15
     ax_z.plot(geom.cable_coords[zoom_m, 0], geom.cable_coords[zoom_m, 1], color="#64748b", lw=2.2)
@@ -555,44 +598,131 @@ def plot_etesal_cable_map(
     coil_ch = np.arange(0, min(90, ch_start + 1))
     if len(coil_ch) > 1:
         clat, clon, _, _ = geom.channel_to_coords(coil_ch)
-        ax_z.scatter(clon, clat, color="#9333ea", s=45, zorder=5, label=f"Bobina entrada S/E (ch 0–{coil_ch[-1]})")
+        ax_z.scatter(clon, clat, color="#9333ea", s=40, zorder=5, label=f"Bobina S/E (ch 0–{coil_ch[-1]})")
 
-    z_act = s_act <= 6500.0
+    z_act = s_act <= 5500.0
     if np.any(z_act):
-        ax_z.plot(lon_act[z_act], lat_act[z_act], color="#2563eb", lw=3.6, label=f"Tramo activo (exceso OPGW ×{slack:.3f})")
+        ax_z.plot(lon_act[z_act], lat_act[z_act], color="#2563eb", lw=3.6, label=f"Tramo activo (×{slack:.3f})")
 
-    tw_z = (geom.towers_s_m <= 6500.0) & (geom.towers_dist_m <= 500.0)
+    tw_z = (geom.towers_s_m <= 5500.0) & (geom.towers_dist_m <= 500.0)
     if np.any(tw_z):
-        ax_z.scatter(geom.towers_lonlat[tw_z, 0], geom.towers_lonlat[tw_z, 1], marker="^", s=34, color="#334155",
-                     zorder=5, label="Torres ETESAL (líneas 1 y 2)")
+        ax_z.scatter(geom.towers_lonlat[tw_z, 0], geom.towers_lonlat[tw_z, 1], marker="^", s=28, color="#334155",
+                     zorder=5, label="Torres ETESAL")
 
     sub0 = geom.substations[0]
-    ax_z.scatter([sub0["lon"]], [sub0["lat"]], marker="D", s=80, color="#f59e0b", edgecolor="black", zorder=7)
-    ax_z.text(sub0["lon"], sub0["lat"] + 0.0022, "S/E Acajutla", fontsize=8.5, fontweight="bold", ha="left", path_effects=text_stroke)
+    ax_z.scatter([sub0["lon"]], [sub0["lat"]], marker="D", s=72, color="#f59e0b", edgecolor="black", zorder=7)
+    ax_z.annotate("S/E Acajutla", xy=(sub0["lon"], sub0["lat"]), xytext=(4, -14), textcoords="offset points",
+                  fontsize=8.0, fontweight="bold", path_effects=text_stroke)
 
     lat_s, lon_s, _, _ = geom.channel_to_coords([ch_start])
-    ax_z.scatter([lon_s[0]], [lat_s[0]], marker="s", s=55, color="#0ea5e9", edgecolor="black", zorder=7, label=f"Inicio ventana (ch {ch_start})")
+    ax_z.scatter([lon_s[0]], [lat_s[0]], marker="s", s=50, color="#0ea5e9", edgecolor="black", zorder=7, label=f"Inicio (ch {ch_start})")
 
-    # Closest projection line to Borehole
-    ax_z.plot([borehole_meta["lon"], borehole_proj["proj_lon"]], [borehole_meta["lat"], borehole_proj["proj_lat"]],
-              linestyle=":", color="#dc2626", lw=2.0, zorder=6)
-    ax_z.scatter([borehole_proj["proj_lon"]], [borehole_proj["proj_lat"]], marker="o", s=45, color="#dc2626", edgecolor="white", zorder=7)
-    ax_z.scatter([borehole_meta["lon"]], [borehole_meta["lat"]], marker="*", s=210, color="#dc2626", edgecolor="black", zorder=8)
-    ax_z.text(
-        borehole_meta["lon"] + 0.001, borehole_meta["lat"] + 0.0012,
-        f"Pozo N.° 1 Acajutla\n(d = {borehole_proj['dist_m']:.0f} m de ch ~{borehole_proj['approx_channel']:.0f})",
-        fontsize=8.2, fontweight="bold", color="#991b1b", path_effects=text_stroke,
-    )
+    acaj_offsets = {
+        "santa_agueda": (-28, -26, "top"),
+        "ivu_acajutla": (-34, 16, "bottom"),
+        "la_magdalena": (-12, 18, "bottom"),
+        "acajutla_n5": (-18, -28, "top"),
+    }
+    if acaj_wells:
+        for pw in acaj_wells:
+            w = pw["well"]
+            is_dh = (w.well_id == "santa_agueda")
+            col = "#dc2626" if is_dh else "#0284c7"
+            mk = "*" if is_dh else "o"
+            sz = 200 if is_dh else 70
+            ax_z.plot([w.lon, pw["proj_lon"]], [w.lat, pw["proj_lat"]], linestyle=":", color=col, lw=1.7, zorder=6)
+            ax_z.scatter([pw["proj_lon"]], [pw["proj_lat"]], marker="o", s=38, color=col, edgecolor="white", zorder=7)
+            ax_z.scatter([w.lon], [w.lat], marker=mk, s=sz, color=col, edgecolor="black", zorder=8)
+            ox, oy, _ = acaj_offsets.get(w.well_id, (6, 8, "bottom"))
+            lbl = f"{w.short_name}\n(d={pw['dist_m']:.0f} m, {w.total_depth_m:.0f} m)"
+            ax_z.annotate(
+                lbl, xy=(w.lon, w.lat), xytext=(ox, oy), textcoords="offset points",
+                fontsize=7.3, fontweight="bold", color="#7f1d1d" if is_dh else "#0c4a6e",
+                path_effects=text_stroke, arrowprops=dict(arrowstyle="-", color=col, lw=0.7, alpha=0.7)
+            )
+    else:
+        ax_z.plot([borehole_meta["lon"], borehole_proj["proj_lon"]], [borehole_meta["lat"], borehole_proj["proj_lat"]],
+                  linestyle=":", color="#dc2626", lw=2.0, zorder=6)
+        ax_z.scatter([borehole_proj["proj_lon"]], [borehole_proj["proj_lat"]], marker="o", s=45, color="#dc2626", edgecolor="white", zorder=7)
+        ax_z.scatter([borehole_meta["lon"]], [borehole_meta["lat"]], marker="*", s=210, color="#dc2626", edgecolor="black", zorder=8)
+        ax_z.text(
+            borehole_meta["lon"] + 0.001, borehole_meta["lat"] + 0.0012,
+            f"Pozo N.° 1 Acajutla\n(d = {borehole_proj['dist_m']:.0f} m de ch ~{borehole_proj['approx_channel']:.0f})",
+            fontsize=8.0, fontweight="bold", color="#991b1b", path_effects=text_stroke,
+        )
 
     ax_z.set_aspect(aspect_geo)
-    ax_z.margins(x=0.10, y=0.14)
-    ax_z.set_xlabel("Longitud (°W)", fontsize=10.5)
-    ax_z.set_ylabel("Latitud (°N)", fontsize=10.5)
-    ax_z.set_title("b) Zoom corredor Acajutla – Pozo (0–6.5 km)", fontsize=11, fontweight="bold", loc="left")
+    ax_z.margins(x=0.28, y=0.20)
+    ax_z.set_xlabel("Longitud (°W)", fontsize=10.0)
+    ax_z.set_ylabel("Latitud (°N)", fontsize=10.0)
+    ax_z.set_title("b) Zoom Cuenca Acajutla (0–5.5 km)", fontsize=10.5, fontweight="bold", loc="left")
     ax_z.grid(True, linestyle="--", alpha=0.35)
-    ax_z.legend(loc="upper left", fontsize=7.8, framealpha=0.92)
+    ax_z.legend(loc="upper left", fontsize=7.2, framealpha=0.93)
 
-    fig.suptitle("Georreferenciación del cable OPGW ETESAL y sondeo de calibración", fontsize=12.5, fontweight="bold")
+    # Panel (c): Sonsonate / Izalco zoom (14.5 - 24.8 km)
+    if has_sons_panel:
+        ax_s = axes[2]
+        zoom_s = (geom.cable_dist_m >= 14500.0) & (geom.cable_dist_m <= 24800.0)
+        if np.sum(zoom_s) >= 2:
+            ax_s.plot(geom.cable_coords[zoom_s, 0], geom.cable_coords[zoom_s, 1], color="#64748b", lw=2.2)
+
+        s_act_mask = (s_act >= 14500.0) & (s_act <= 24800.0)
+        if np.any(s_act_mask):
+            ax_s.plot(lon_act[s_act_mask], lat_act[s_act_mask], color="#2563eb", lw=3.6, label="Tramo activo NE")
+
+        tw_s = (geom.towers_s_m >= 14500.0) & (geom.towers_s_m <= 24800.0) & (geom.towers_dist_m <= 500.0)
+        if np.any(tw_s):
+            ax_s.scatter(geom.towers_lonlat[tw_s, 0], geom.towers_lonlat[tw_s, 1], marker="^", s=26, color="#334155",
+                         zorder=5, label="Torres ETESAL")
+
+        bends_s = [b for b in bends if 14500.0 <= float(b["s_ground_m"]) <= 24800.0]
+        if bends_s:
+            b_s_lo = min(float(b["s_ground_m"]) for b in bends_s) / 1000.0
+            b_s_hi = max(float(b["s_ground_m"]) for b in bends_s) / 1000.0
+            ax_s.scatter(
+                [b["lon"] for b in bends_s], [b["lat"] for b in bends_s],
+                marker="o", s=34, color="#ea580c", edgecolor="black", lw=0.4, zorder=7,
+                label=f"Codos >15° ({b_s_lo:.1f}–{b_s_hi:.1f} km)",
+            )
+
+        if len(geom.substations) >= 2:
+            sub1 = geom.substations[1]
+            ax_s.scatter([sub1["lon"]], [sub1["lat"]], marker="D", s=74, color="#f59e0b", edgecolor="black", zorder=7)
+            ax_s.annotate("S/E Sonsonate\n/ Izalco", xy=(sub1["lon"], sub1["lat"]), xytext=(8, -26),
+                          textcoords="offset points", fontsize=7.5, fontweight="bold", path_effects=text_stroke,
+                          arrowprops=dict(arrowstyle="-", color="#92400e", lw=0.6))
+
+        sons_offsets = {
+            "san_andres": (-78, -6),
+            "san_felipe": (-84, -8),
+            "jardines_sonsonate": (-68, 16),
+            "las_victorias": (22, -26),
+            "santa_eugenia_norte": (-86, 12),
+            "las_palmeras": (-74, 14),
+        }
+        for pw in sons_wells:
+            w = pw["well"]
+            col = "#7c3aed"
+            ax_s.plot([w.lon, pw["proj_lon"]], [w.lat, pw["proj_lat"]], linestyle=":", color=col, lw=1.6, zorder=6)
+            ax_s.scatter([pw["proj_lon"]], [pw["proj_lat"]], marker="o", s=34, color=col, edgecolor="white", zorder=7)
+            ax_s.scatter([w.lon], [w.lat], marker="s", s=62, color=col, edgecolor="black", zorder=8)
+            ox, oy = sons_offsets.get(w.well_id, (-60, 8))
+            lbl = f"{w.short_name}\n({pw['dist_m']:.0f} m | {w.total_depth_m:.0f} m)"
+            ax_s.annotate(
+                lbl, xy=(w.lon, w.lat), xytext=(ox, oy), textcoords="offset points",
+                fontsize=7.2, fontweight="bold", color="#4c1d95", path_effects=text_stroke,
+                arrowprops=dict(arrowstyle="-", color=col, lw=0.7, alpha=0.7)
+            )
+
+        ax_s.set_aspect(aspect_geo)
+        ax_s.margins(x=0.25, y=0.18)
+        ax_s.set_xlabel("Longitud (°W)", fontsize=10.0)
+        ax_s.set_ylabel("Latitud (°N)", fontsize=10.0)
+        ax_s.set_title("c) Zoom Piedemonte Sonsonate–Izalco", fontsize=10.5, fontweight="bold", loc="left")
+        ax_s.grid(True, linestyle="--", alpha=0.35)
+        ax_s.legend(loc="lower right", fontsize=7.0, framealpha=0.93)
+
+    fig.suptitle("Georreferenciación del cable OPGW ETESAL y red multi-pozo (Acajutla–Sonsonate)", fontsize=12.5, fontweight="bold")
     plt.tight_layout()
     plt.savefig(save_path, dpi=200)
     plt.close(fig)
@@ -898,6 +1028,95 @@ def plot_depth_zoom_vs30(
     print(f"Saved figure to {save_path}")
 
 
+def _draw_litho_column(
+    ax,
+    x_center: float,
+    width: float,
+    well,
+    top_ref: float = 0.0,
+    z_sign: float = 1.0,
+    max_depth_m: Optional[float] = None,
+    alpha: float = 0.92,
+    lw: float = 0.45,
+    show_water_table: bool = True,
+):
+    """Draws a color-coded stratigraphic well column using FACIES_META."""
+    from .borehole import FACIES_META
+
+    x0 = float(x_center) - 0.5 * float(width)
+    for iv in well.intervals:
+        zt = float(iv.z_top_m)
+        zb = float(iv.z_bot_m)
+        if max_depth_m is not None:
+            if zt >= max_depth_m:
+                break
+            zb = min(zb, float(max_depth_m))
+        y_a = top_ref + z_sign * zt
+        y_b = top_ref + z_sign * zb
+        y_lo = min(y_a, y_b)
+        h_val = abs(y_b - y_a)
+        meta = FACIES_META.get(iv.facies, {"color": "#94a3b8"})
+        rect = Rectangle(
+            (x0, y_lo),
+            float(width),
+            h_val,
+            facecolor=meta["color"],
+            edgecolor="#1e293b",
+            linewidth=lw,
+            alpha=alpha,
+            zorder=5,
+        )
+        ax.add_patch(rect)
+
+    if show_water_table and well.water_table_m is not None:
+        if max_depth_m is None or well.water_table_m <= max_depth_m:
+            y_nf = top_ref + z_sign * float(well.water_table_m)
+            ax.plot([x0 - 0.18 * width, x0 + 1.18 * width], [y_nf, y_nf],
+                    color="#0284c7", lw=1.5, zorder=7)
+            ax.scatter([x_center], [y_nf], marker="v", s=26, color="#0284c7",
+                       edgecolor="white", lw=0.4, zorder=8)
+
+
+def _spread_column_positions(
+    x_vals: Sequence[float],
+    min_sep: float,
+    x_min: float,
+    x_max: float,
+) -> List[float]:
+    """Computes minimally displaced horizontal plot centers so adjacent well columns never overlap."""
+    n = len(x_vals)
+    if n == 0:
+        return []
+    pos = sorted((float(v), i) for i, v in enumerate(x_vals))
+    coords = [float(np.clip(p[0], x_min, x_max)) for p in pos]
+    for _ in range(25):
+        changed = False
+        for k in range(1, n):
+            if coords[k] - coords[k - 1] < min_sep:
+                diff = min_sep - (coords[k] - coords[k - 1])
+                coords[k - 1] -= 0.5 * diff
+                coords[k] += 0.5 * diff
+                changed = True
+        if coords[0] < x_min:
+            coords[0] = x_min
+            for k in range(1, n):
+                if coords[k] - coords[k - 1] < min_sep:
+                    coords[k] = coords[k - 1] + min_sep
+            changed = True
+        if coords[-1] > x_max:
+            coords[-1] = x_max
+            for k in range(n - 2, -1, -1):
+                if coords[k + 1] - coords[k] < min_sep:
+                    coords[k] = coords[k + 1] - min_sep
+            changed = True
+        if not changed:
+            break
+    out = [0.0] * n
+    for (_, orig_i), xc in zip(pos, coords):
+        out[orig_i] = float(np.clip(xc, x_min, x_max))
+    return out
+
+
 def plot_borehole_local_validation(
     z_fine: np.ndarray,
     bh_vs: np.ndarray,
@@ -911,28 +1130,56 @@ def plot_borehole_local_validation(
     ch_local_range: Tuple[int, int],
     borehole_proj: dict,
     save_path: str = "2_2_d_borehole_local_validation.png",
+    inv_acaj=None,
+    inv_sons=None,
+    sons_das_vs: Optional[np.ndarray] = None,
+    sons_ch_range: Optional[Tuple[int, int]] = None,
+    corridor_wells: Optional[Sequence[dict]] = None,
 ):
     """
-    Detailed 0-80 m comparison between Acajutla Down-Hole measurements (Vs, Vp/Vs, Poisson nu),
-    local DAS dispersion near the borehole, hybrid calibrated profile, and 1D Rayleigh inversion.
+    Detailed comparison between Acajutla Down-Hole measurements (Vs, Vp/Vs, Poisson nu),
+    local DAS dispersion near Acajutla (and Sonsonate/Izalco when covered), hybrid profile,
+    domain-specific 1D Rayleigh inversions, and stratigraphic well columns.
     """
-    fig, axes = plt.subplots(1, 2, figsize=(12.6, 5.8), sharey=True, gridspec_kw={"width_ratios": [1.35, 0.85]})
+    from .borehole import FACIES_META
 
-    m80 = z_fine <= 80.0
-    zf = z_fine[m80]
+    has_dual_domains = (inv_sons is not None) and (sons_das_vs is not None)
+
+    if has_dual_domains:
+        fig, axes = plt.subplots(
+            1, 3, figsize=(16.8, 6.8),
+            gridspec_kw={"width_ratios": [1.28, 1.32, 0.84]}
+        )
+    else:
+        fig, axes = plt.subplots(
+            1, 2, figsize=(12.8, 6.0), sharey=True,
+            gridspec_kw={"width_ratios": [1.35, 0.85]}
+        )
+
+    # Panel (a): SW Acajutla Domain
+    z_lim_a = 150.0 if (has_dual_domains or corridor_wells) else 80.0
+    ma = z_fine <= z_lim_a
+    zf_a = z_fine[ma]
     ax = axes[0]
 
-    fin_bh = np.isfinite(bh_vs[m80])
+    fin_bh = np.isfinite(bh_vs[ma])
     if np.any(fin_bh):
-        ax.plot(bh_vs[m80][fin_bh], zf[fin_bh], color="#15803d", lw=2.7, label="Pozo Down-Hole medido (0–50 m)")
-        ax.fill_betweenx(zf[fin_bh], 0.0, bh_vs[m80][fin_bh], color="#22c55e", alpha=0.12)
+        ax.plot(bh_vs[ma][fin_bh], zf_a[fin_bh], color="#15803d", lw=2.6, label="Down-Hole medido (0–50 m)")
+        ax.fill_betweenx(zf_a[fin_bh], 0.0, bh_vs[ma][fin_bh], color="#22c55e", alpha=0.11)
 
-    ax.plot(local_das_vs[m80], zf, color="#ea580c", lw=2.0, linestyle="--",
-            label=f"DAS ventana local (ch {ch_local_range[0]}–{ch_local_range[1]})")
-    ax.plot(hybrid_vs[m80], zf, color="#0f766e", lw=2.1, linestyle="-.",
-            label="Perfil híbrido calibrado (Pozo + DAS)")
-    if inv_z is not None and inv_vs is not None:
-        mi = inv_z <= 80.0
+    ax.plot(local_das_vs[ma], zf_a, color="#ea580c", lw=1.9, linestyle="--",
+            label=f"DAS local SW (ch {ch_local_range[0]}–{ch_local_range[1]})")
+    ax.plot(hybrid_vs[ma], zf_a, color="#0f766e", lw=2.0, linestyle="-.",
+            label="Perfil híbrido (Pozo + DAS)")
+
+    inv_use_a = inv_acaj if inv_acaj is not None else None
+    if inv_use_a is not None:
+        mi = inv_use_a.z_grid_m <= z_lim_a
+        if np.any(mi):
+            ax.plot(inv_use_a.vs_grid_ms[mi], inv_use_a.z_grid_m[mi], color="#1d4ed8", lw=2.2,
+                    label=f"Inv. 1D Acajutla (RMS {inv_use_a.rms_misfit_ms:.0f} m/s)")
+    elif inv_z is not None and inv_vs is not None:
+        mi = inv_z <= z_lim_a
         if np.any(mi):
             m_above = (inv_z >= 30.0) & (inv_z < 50.0)
             m_lvz = (inv_z >= 50.0) & (inv_z <= 70.0)
@@ -940,54 +1187,327 @@ def plot_borehole_local_validation(
                 np.any(m_above) and np.any(m_lvz)
                 and float(np.mean(inv_vs[m_lvz])) < float(np.mean(inv_vs[m_above]))
             )
-            inv_lbl = "Inversión 1D Rayleigh (LVZ 50–70 m)" if has_lvz_50_70 else "Inversión 1D Rayleigh (no monótona)"
+            inv_lbl = "Inversión 1D Rayleigh (LVZ 50–70 m)" if has_lvz_50_70 else "Inversión 1D Rayleigh"
             ax.plot(inv_vs[mi], inv_z[mi], color="#1d4ed8", lw=2.2, label=inv_lbl)
 
     for z_h, lbl in litho_horizons:
-        if z_h <= 80.0:
-            ax.axhline(z_h, color="#475569", linestyle=":", lw=1.1, alpha=0.8)
+        if z_h <= min(80.0, z_lim_a):
+            ax.axhline(z_h, color="#475569", linestyle=":", lw=0.95, alpha=0.75)
             if 29.0 <= z_h <= 30.5:
-                y_txt, va_txt = z_h + 0.8, "top"
+                y_txt, va_txt = z_h + 1.2, "top"
             else:
-                y_txt, va_txt = z_h - 0.6, "bottom"
-            ax.text(1680.0, y_txt, lbl, fontsize=7.6, color="#334155", ha="right", va=va_txt,
-                    bbox=dict(boxstyle="round,pad=0.12", facecolor="white", edgecolor="none", alpha=0.82))
+                y_txt, va_txt = z_h - 0.8, "bottom"
+            ax.text(1780.0 if corridor_wells else 1680.0, y_txt, lbl, fontsize=6.9, color="#334155",
+                    ha="right", va=va_txt, bbox=dict(boxstyle="round,pad=0.10", facecolor="white", edgecolor="none", alpha=0.80))
 
-    ax.set_xlim(0.0, 1750.0)
-    ax.set_ylim(80.0, 0.0)
-    ax.set_xlabel("Velocidad de onda de corte Vs (m/s)", fontsize=10.5)
-    ax.set_ylabel("Profundidad z (m)", fontsize=10.5)
+    acaj_cols = [
+        pw["well"] for pw in (corridor_wells or [])
+        if pw["well"].role == "corredor_acajutla"
+    ]
+    if acaj_cols:
+        ax.axhline(0.0, color="#0f172a", lw=0.8)
+        x_cols = np.linspace(2220.0, 2760.0, len(acaj_cols))
+        short_lbls = {
+            "santa_agueda": "S.Ág.",
+            "ivu_acajutla": "IVU",
+            "la_magdalena": "Magd.",
+            "acajutla_n5": "Acaj.5",
+        }
+        for xc, w in zip(x_cols, acaj_cols):
+            _draw_litho_column(ax, float(xc), 115.0, w, top_ref=0.0, z_sign=1.0, max_depth_m=z_lim_a)
+            ax.text(float(xc), -3.0, short_lbls.get(w.well_id, w.short_name[:6]),
+                    ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#1e293b")
+        ax.set_xlim(0.0, 2900.0)
+        ax.set_ylim(z_lim_a + 4.0, -17.0)
+        ax.set_yticks(np.arange(0, int(z_lim_a) + 1, 25))
+    else:
+        ax.set_xlim(0.0, 1750.0)
+        ax.set_ylim(z_lim_a, 0.0)
+
+    ax.set_xlabel("Velocidad de onda de corte Vs (m/s)", fontsize=10.0)
+    ax.set_ylabel("Profundidad z (m)", fontsize=10.0)
     ax.set_title(
-        f"a) Validación somera 0–80 m (Pozo a {borehole_proj['dist_m']:.0f} m de ch ~{borehole_proj['approx_channel']:.0f})",
-        fontsize=10.5, fontweight="bold", loc="left"
+        f"a) Dominio SW Acajutla (d = {borehole_proj['dist_m']:.0f} m, ch {ch_local_range[0]}–{ch_local_range[1]})",
+        fontsize=10.0, fontweight="bold", loc="left"
     )
     ax.grid(True, linestyle="--", alpha=0.45)
-    ax.legend(loc="lower left", fontsize=8.0, framealpha=0.93)
+    ax.legend(loc="lower left", fontsize=7.2, framealpha=0.93)
 
-    # Panel (b): Vp/Vs and Poisson ratio measured in Down-Hole
-    ax2 = axes[1]
-    vp_vs_bh = bh_vp[m80][fin_bh] / bh_vs[m80][fin_bh]
-    nu_vals = bh_nu[m80][fin_bh]
-    ax2.plot(vp_vs_bh, zf[fin_bh], color="#7c3aed", lw=2.4, label="Razón Vp/Vs (Down-Hole)")
-    ax2.axvline(1.73, color="#94a3b8", linestyle="--", lw=1.3, label="Referencia roca seca (Vp/Vs = 1.73)")
-    ax2.axhline(28.0, color="#0284c7", linestyle=":", lw=1.4, label="Nivel freático (28 m)")
+    # Panel (b): NE Sonsonate/Izalco Domain (if dual)
+    if has_dual_domains:
+        ax_ne = axes[1]
+        z_lim_b = 300.0
+        mb = z_fine <= z_lim_b
+        zf_b = z_fine[mb]
+
+        ch_s_lbl = f"ch {sons_ch_range[0]}–{sons_ch_range[1]}" if sons_ch_range else "tramo NE"
+        ax_ne.plot(sons_das_vs[mb], zf_b, color="#ea580c", lw=2.0, linestyle="--",
+                   label=f"DAS local NE ({ch_s_lbl})")
+        if inv_sons is not None:
+            mi_s = inv_sons.z_grid_m <= z_lim_b
+            if np.any(mi_s):
+                ax_ne.plot(inv_sons.vs_grid_ms[mi_s], inv_sons.z_grid_m[mi_s], color="#1d4ed8", lw=2.3,
+                           label=f"Inv. 1D Sonsonate (RMS {inv_sons.rms_misfit_ms:.0f} m/s)")
+
+        ax_ne.axhspan(153.0, 219.0, color="#fbbf24", alpha=0.14, label="Horiz. ceniza/arcilla Sta. Eugenia (153–219 m)")
+        ax_ne.axhline(153.0, color="#b45309", linestyle=":", lw=1.0, alpha=0.8)
+        ax_ne.axhline(219.0, color="#b45309", linestyle=":", lw=1.0, alpha=0.8)
+
+        sons_pick_ids = ("san_andres", "las_victorias", "santa_eugenia_norte", "las_palmeras")
+        well_map = {pw["well_id"]: pw["well"] for pw in (corridor_wells or [])}
+        sons_cols = [well_map[wid] for wid in sons_pick_ids if wid in well_map]
+        if sons_cols:
+            ax_ne.axhline(0.0, color="#0f172a", lw=0.8)
+            x_cols_b = np.linspace(3800.0, 4580.0, len(sons_cols))
+            short_b = {
+                "san_andres": "S.And.",
+                "las_victorias": "Vict.",
+                "santa_eugenia_norte": "S.Eug.",
+                "las_palmeras": "Palm.",
+            }
+            for xc, w in zip(x_cols_b, sons_cols):
+                _draw_litho_column(ax_ne, float(xc), 185.0, w, top_ref=0.0, z_sign=1.0, max_depth_m=z_lim_b)
+                ax_ne.text(float(xc), -6.0, short_b.get(w.well_id, w.short_name[:6]),
+                           ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#1e293b")
+            ax_ne.set_xlim(0.0, 4800.0)
+            ax_ne.set_ylim(z_lim_b + 6.0, -34.0)
+            ax_ne.set_yticks(np.arange(0, int(z_lim_b) + 1, 50))
+        else:
+            ax_ne.set_xlim(0.0, 3800.0)
+            ax_ne.set_ylim(z_lim_b, 0.0)
+
+        ax_ne.set_xlabel("Velocidad de onda de corte Vs (m/s)", fontsize=10.0)
+        ax_ne.set_ylabel("Profundidad z (m)", fontsize=10.0)
+        ax_ne.set_title("b) Dominio NE Sonsonate–Izalco (0–300 m)", fontsize=10.0, fontweight="bold", loc="left")
+        ax_ne.grid(True, linestyle="--", alpha=0.45)
+        ax_ne.legend(loc="lower left", fontsize=7.0, framealpha=0.93)
+
+        ax2 = axes[2]
+    else:
+        ax2 = axes[1]
+
+    # Elastic Vp/Vs and Poisson ratio panel (0-80 m)
+    m80 = z_fine <= 80.0
+    zf80 = z_fine[m80]
+    fin_80 = np.isfinite(bh_vs[m80])
+    vp_vs_bh = bh_vp[m80][fin_80] / bh_vs[m80][fin_80]
+    nu_vals = bh_nu[m80][fin_80]
+    ax2.plot(vp_vs_bh, zf80[fin_80], color="#7c3aed", lw=2.3, label="Vp/Vs Down-Hole (Acajutla)")
+    ax2.axvline(1.73, color="#94a3b8", linestyle="--", lw=1.2, label="Roca seca (1.73)")
+    ax2.axhline(28.0, color="#0284c7", linestyle=":", lw=1.4, label="NF Sta. Águeda (28 m)")
+    if has_dual_domains:
+        ax2.axhspan(18.3, 36.3, color="#38bdf8", alpha=0.10, label="Rango NF Acajutla (18–36 m)")
+        ax2.set_ylim(80.0, 0.0)
     ax2.set_xlim(1.3, 3.2)
-    ax2.set_xlabel("Razón Vp/Vs (adimensional)", fontsize=10.5)
-    ax2.set_title("b) Razón elástica Vp/Vs y coeficiente de Poisson", fontsize=10.5, fontweight="bold", loc="left")
+    ax2.set_xlabel("Razón Vp/Vs (adimensional)", fontsize=10.0)
+    panel_lbl = "c)" if has_dual_domains else "b)"
+    ax2.set_title(f"{panel_lbl} Vp/Vs y Poisson ν (0–80 m)", fontsize=10.0, fontweight="bold", loc="left")
     ax2.grid(True, linestyle="--", alpha=0.45)
 
     ax2_top = ax2.twiny()
-    ax2_top.plot(nu_vals, zf[fin_bh], color="#0284c7", lw=1.8, linestyle="-.", label="Poisson ν")
+    ax2_top.plot(nu_vals, zf80[fin_80], color="#0284c7", lw=1.7, linestyle="-.", label="Poisson ν")
     ax2_top.set_xlim(0.10, 0.48)
-    ax2_top.set_xlabel("Coeficiente de Poisson ν", fontsize=9.5, color="#0284c7")
+    ax2_top.set_xlabel("Coeficiente de Poisson ν", fontsize=9.2, color="#0284c7")
     ax2_top.tick_params(axis="x", labelcolor="#0284c7")
 
     h1, l1 = ax2.get_legend_handles_labels()
     h2, l2 = ax2_top.get_legend_handles_labels()
-    ax2.legend(h1 + h2, l1 + l2, loc="lower left", fontsize=7.8, framealpha=0.93)
+    ax2.legend(h1 + h2, l1 + l2, loc="lower left", fontsize=7.0, framealpha=0.93)
 
-    fig.suptitle("Validación directa con Sondeo Geológico y Down-Hole Acajutla (Pozo N.° 1)", fontsize=12, fontweight="bold")
-    plt.tight_layout()
+    if corridor_wells:
+        handles = [Patch(facecolor=m["color"], edgecolor="#1e293b", lw=0.6, label=m["label"])
+                   for m in FACIES_META.values()]
+        fig.legend(handles=handles, loc="lower center", ncol=3, fontsize=8.0,
+                   framealpha=0.95, bbox_to_anchor=(0.5, 0.01))
+        fig.suptitle("Validación multi-pozo e inversión Rayleigh 1D por dominios geológicos", fontsize=12.0, fontweight="bold")
+        fig.tight_layout(rect=[0.0, 0.09, 1.0, 0.95])
+    else:
+        fig.suptitle("Validación directa con Sondeo Geológico y Down-Hole Acajutla (Pozo N.° 1)", fontsize=12.0, fontweight="bold")
+        plt.tight_layout()
+
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
+    print(f"Saved figure to {save_path}")
+
+
+def plot_corridor_well_correlation(
+    base_vel: np.ndarray,
+    vp_vs_2d: np.ndarray,
+    rtm_image: np.ndarray,
+    dx: float,
+    dz: float,
+    s_start_m: float,
+    fault_x_idx: int,
+    z_nf_x: np.ndarray,
+    elev_x: np.ndarray,
+    projected_wells: Sequence[dict],
+    bends_s_m: Optional[Sequence[float]] = None,
+    rtm_label: str = "TSW-RTM Elástico P-SV 2D",
+    fault_label: str = "Máximo gradiente lateral",
+    save_path: str = "3_b_correlacion_pozos_vs2d.png",
+):
+    """
+    3-panel geological-geophysical correlation along the ETESAL OPGW corridor:
+    (a) Depth 0-350 m: pseudo-2D Vs(x,z) + well columns + interpolated water table z_NF(x)
+    (b) Absolute elevation (msnm): topographic profile + lithology columns + piezometric surface
+    (c) Depth 0-500 m: TSW-RTM migrated image + Vp/Vs contours + well columns.
+    """
+    from .borehole import FACIES_META
+
+    nz, nx = base_vel.shape
+    x_km = np.arange(nx, dtype=np.float64) * dx / 1000.0
+    L_km = float(nx * dx / 1000.0)
+    fault_km = float(fault_x_idx * dx / 1000.0)
+    text_stroke = [pe.withStroke(linewidth=2.3, foreground="white")]
+
+    corridor = [
+        pw for pw in projected_wells
+        if pw.get("is_corridor", False)
+        and (-0.5 <= (float(pw["s_ground_m"]) - s_start_m) / 1000.0 <= L_km + 0.9)
+    ]
+    raw_x_km = [(float(pw["s_ground_m"]) - s_start_m) / 1000.0 for pw in corridor]
+    col_w_km = max(0.36, 0.019 * L_km)
+    spread_x_km = _spread_column_positions(raw_x_km, min_sep=max(0.68, col_w_km * 1.55), x_min=0.35, x_max=max(0.6, L_km - 0.35))
+    short_map = {
+        "acajutla_n5": "Acaj. 5",
+        "ivu_acajutla": "IVU",
+        "santa_agueda": "Sta. Águeda",
+        "la_magdalena": "La Magd.",
+        "san_andres": "San Andrés",
+        "san_felipe": "San Felipe",
+        "jardines_sonsonate": "Jardines",
+        "las_victorias": "Las Vict.",
+        "santa_eugenia_norte": "Sta. Eugenia",
+        "las_palmeras": "Las Palm.",
+    }
+
+    fig, axes = plt.subplots(3, 1, figsize=(14.8, 12.6))
+
+    # Panel (a): Depth 0 - 350 m on Vs(x, z)
+    ax_a = axes[0]
+    iz_a = min(nz, max(6, int(round(350.0 / dz)) + 1))
+    z_max_a = iz_a * dz
+    ext_a = [0.0, L_km, z_max_a, 0.0]
+    im_vs = ax_a.imshow(base_vel[:iz_a, :], aspect="auto", cmap="viridis", extent=ext_a, vmin=350.0, vmax=2800.0, alpha=0.88)
+    ax_a.plot(x_km, z_nf_x, color="#0284c7", lw=2.1, linestyle="--",
+              path_effects=[pe.withStroke(linewidth=3.2, foreground="white")],
+              label="Nivel freático interpolado z_NF(x)", zorder=6)
+    ax_a.axvline(fault_km, color="#dc2626", lw=1.8, linestyle="--", label=f"{fault_label} ({fault_km:.2f} km)", zorder=6)
+
+    for b_s in (bends_s_m or []):
+        bx = (float(b_s) - s_start_m) / 1000.0
+        if 0.0 <= bx <= L_km:
+            ax_a.axvline(bx, color="#f97316", lw=0.85, linestyle=":", alpha=0.75, zorder=4)
+
+    for pw, x_true, x_plt in zip(corridor, raw_x_km, spread_x_km):
+        w = pw["well"]
+        _draw_litho_column(ax_a, x_plt, col_w_km, w, top_ref=0.0, z_sign=1.0, max_depth_m=z_max_a)
+        if abs(x_plt - x_true) > 0.08:
+            ax_a.plot([np.clip(x_true, 0.0, L_km), x_plt], [4.0, 0.0], color="#0f172a", lw=0.7, zorder=6)
+        lbl_s = short_map.get(w.well_id, w.short_name)
+        is_right_edge = (x_plt > L_km - 1.3)
+        ax_a.text(
+            x_plt + (0.08 if is_right_edge else -0.06),
+            -8.0,
+            lbl_s,
+            ha="right" if is_right_edge else "left",
+            va="bottom",
+            fontsize=7.3,
+            fontweight="bold",
+            rotation=-36 if is_right_edge else 38,
+            color="#0f172a",
+            path_effects=text_stroke,
+        )
+
+    ax_a.set_xlim(0.0, L_km)
+    ax_a.set_ylim(z_max_a, -82.0)
+    ax_a.set_yticks(np.arange(0, int(z_max_a) + 1, 50))
+    ax_a.set_ylabel("Profundidad z (m)", fontsize=10.0)
+    ax_a.set_title("a) Correlación litológica y nivel freático sobre Vs(x, z) pseudo-2D (0–350 m)",
+                   fontsize=10.8, fontweight="bold", loc="left")
+    ax_a.legend(loc="lower left", fontsize=8.0, framealpha=0.92)
+    cbar_a = fig.colorbar(im_vs, ax=ax_a, pad=0.015, fraction=0.022)
+    cbar_a.set_label("Vs (m/s)", fontsize=9.0)
+
+    # Panel (b): Absolute elevation msnm
+    ax_b = axes[1]
+    ax_b.fill_between(x_km, -180.0, elev_x, color="#f1f5f9", zorder=1)
+    ax_b.plot(x_km, elev_x, color="#475569", lw=1.8, label="Perfil topográfico interpolado (msnm)", zorder=4)
+    ax_b.plot(x_km, elev_x - z_nf_x, color="#0284c7", lw=1.8, linestyle="--",
+              label="Superficie piezométrica N.E. (msnm)", zorder=6)
+    ax_b.axhline(0.0, color="#0369a1", lw=1.0, linestyle="-.", alpha=0.65, label="Nivel medio del mar (0 msnm)", zorder=3)
+    ax_b.axvline(fault_km, color="#dc2626", lw=1.6, linestyle="--", alpha=0.8, zorder=4)
+
+    for pw, x_plt in zip(corridor, spread_x_km):
+        w = pw["well"]
+        if w.elevation_m is None:
+            continue
+        _draw_litho_column(ax_b, x_plt, col_w_km, w, top_ref=float(w.elevation_m), z_sign=-1.0)
+        lbl_s = short_map.get(w.well_id, w.short_name)
+        is_right_edge = (x_plt > L_km - 1.3)
+        if w.well_id == "san_felipe":
+            y_lbl = float(w.elevation_m) - float(w.total_depth_m) - 12.0
+            ax_b.text(x_plt, y_lbl, lbl_s, ha="center", va="top", fontsize=7.3,
+                      fontweight="bold", color="#1e293b", path_effects=text_stroke)
+        else:
+            ax_b.text(
+                x_plt + (0.08 if is_right_edge else -0.06),
+                float(w.elevation_m) + 12.0,
+                lbl_s,
+                ha="right" if is_right_edge else "left",
+                va="bottom",
+                fontsize=7.3,
+                fontweight="bold",
+                rotation=-36 if is_right_edge else 38,
+                color="#1e293b",
+                path_effects=text_stroke,
+            )
+
+    ax_b.set_xlim(0.0, L_km)
+    y_hi = max(540.0, float(np.max(elev_x)) + 145.0)
+    ax_b.set_ylim(-150.0, y_hi)
+    ax_b.set_ylabel("Cota absoluta (msnm)", fontsize=10.0)
+    ax_b.set_title("b) Sección estructural en cota absoluta (msnm): relieve costero–piedemonte y columnas litológicas",
+                   fontsize=10.8, fontweight="bold", loc="left")
+    ax_b.grid(True, linestyle="--", alpha=0.35)
+    ax_b.legend(loc="upper left", fontsize=8.0, framealpha=0.92)
+
+    # Panel (c): Migrated TSW-RTM image (0 - 500 m) + Vp/Vs contours + wells
+    ax_c = axes[2]
+    iz_c = min(nz, max(6, int(round(500.0 / dz)) + 1))
+    z_max_c = iz_c * dz
+    ext_c = [0.0, L_km, z_max_c, 0.0]
+    ax_c.imshow(base_vel[:iz_c, :], aspect="auto", cmap="viridis", extent=ext_c, alpha=0.40)
+    vmax_r = float(np.percentile(np.abs(rtm_image[:iz_c, :]), 99.5)) or 1.0
+    ax_c.imshow(rtm_image[:iz_c, :], aspect="auto", cmap="gray", extent=ext_c, vmin=-vmax_r, vmax=vmax_r, alpha=0.72)
+
+    z_c_ax = np.arange(iz_c, dtype=np.float64) * dz
+    if float(np.max(vp_vs_2d[:iz_c, :])) > 2.02 and float(np.min(vp_vs_2d[:iz_c, :])) < 2.18:
+        cs = ax_c.contour(x_km, z_c_ax, vp_vs_2d[:iz_c, :], levels=[2.0, 2.2],
+                          colors=["#fde047", "#38bdf8"], linewidths=1.2, linestyles=["--", "-"], zorder=6)
+        ax_c.clabel(cs, fmt="Vp/Vs=%.1f", fontsize=7.5, inline=True)
+
+    ax_c.plot(x_km, z_nf_x, color="#38bdf8", lw=1.4, linestyle=":", zorder=6)
+    ax_c.axvline(fault_km, color="#dc2626", lw=1.6, linestyle="--", zorder=6)
+
+    for pw, x_plt in zip(corridor, spread_x_km):
+        _draw_litho_column(ax_c, x_plt, col_w_km * 0.88, pw["well"], top_ref=0.0, z_sign=1.0,
+                           max_depth_m=z_max_c, alpha=0.80, lw=0.35, show_water_table=False)
+
+    ax_c.set_xlim(0.0, L_km)
+    ax_c.set_ylim(z_max_c, 0.0)
+    ax_c.set_xlabel("Distancia relativa en ventana DAS (km)", fontsize=10.5)
+    ax_c.set_ylabel("Profundidad z (m)", fontsize=10.0)
+    ax_c.set_title(f"c) Imagen migrada {rtm_label} (0–500 m) con contornos Vp/Vs(x, z) y control de pozos",
+                   fontsize=10.8, fontweight="bold", loc="left")
+
+    facies_handles = [Patch(facecolor=m["color"], edgecolor="#1e293b", lw=0.6, label=m["label"])
+                      for m in FACIES_META.values()]
+    fig.legend(handles=facies_handles, loc="lower center", ncol=3, fontsize=8.5,
+               framealpha=0.95, bbox_to_anchor=(0.5, 0.008))
+    fig.suptitle("Correlación geológica–geofísica integrada a lo largo del corredor OPGW Acajutla–Sonsonate",
+                 fontsize=12.5, fontweight="bold")
+    fig.tight_layout(rect=[0.0, 0.065, 1.0, 0.965])
     plt.savefig(save_path, dpi=200)
     plt.close(fig)
     print(f"Saved figure to {save_path}")

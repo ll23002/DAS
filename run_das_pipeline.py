@@ -17,11 +17,16 @@ from tsw_rtm.borehole import (
     BOREHOLE_META,
     DOWNHOLE_LAYERS,
     LITHOLOGY_HORIZONS,
+    WELL_CATALOG,
     rayleigh_vs_ratio,
     borehole_profile_on_grid,
     compute_borehole_vs30,
     borehole_harmonic_mean_vs,
     build_hybrid_vs_profile,
+    project_wells_to_geometry,
+    interpolate_water_table_along_x,
+    interpolate_elevation_along_x,
+    build_corridor_lava_fraction_grid,
 )
 from tsw_rtm.preprocessing import (
     bandpass_filter,
@@ -73,6 +78,7 @@ from tsw_rtm.visualizer import (
     plot_borehole_local_validation,
     plot_fs_spectrum,
     plot_wave_energy_partition,
+    plot_corridor_well_correlation,
     save_matrix_csv
 )
 
@@ -170,11 +176,14 @@ def build_pseudo2d_velocity_model(
     cr_ratio: float,
     fallback_depth_m: np.ndarray,
     fallback_vs_ms: np.ndarray,
+    x_bh_m: float = None,
+    anchor_decay_m: float = 4000.0,
 ) -> tuple:
     """
     Constructs a data-driven pseudo-2D Vs(x, z) section from sliding-window F-V dispersion
     profiles along the DAS line, anchored in the shallow zone to Backus-upscaled Down-Hole
-    velocities when pozo_on=True. Also identifies the strongest lateral gradient horizon.
+    velocities near Santa Agueda with Gaussian lateral decay (anchor_decay_m) when pozo_on=True.
+    Also identifies the strongest lateral gradient horizon.
     """
     z_grid = np.arange(nz, dtype=np.float64) * dz_sim
     col_profiles = []
@@ -197,15 +206,21 @@ def build_pseudo2d_velocity_model(
         vs_cap = min(2850.0, 1.15 * float(np.max(fallback_vs_ms)))
         vs_col = np.clip(np.interp(z_grid, z_cont, vs_cont_kms * 1000.0), 350.0, vs_cap)
         if bh_cell_vs is not None:
-            z_anchor = min(max(float(z_min_w), 12.0), 32.0)
-            z_end = min(48.0, z_anchor + 14.0)
-            fin = np.isfinite(bh_cell_vs)
-            sh = (z_grid <= z_anchor) & fin
-            vs_col[sh] = bh_cell_vs[sh]
-            tr = (z_grid > z_anchor) & (z_grid <= z_end) & fin
-            if np.any(tr):
-                wt = 0.5 * (1.0 - np.cos(np.pi * (z_grid[tr] - z_anchor) / (z_end - z_anchor)))
-                vs_col[tr] = (1.0 - wt) * bh_cell_vs[tr] + wt * vs_col[tr]
+            if x_bh_m is not None and anchor_decay_m > 0.0:
+                w_lat = float(np.exp(-0.5 * ((float(x_ctr_m) - float(x_bh_m)) / float(anchor_decay_m)) ** 2))
+            else:
+                w_lat = 1.0
+            if w_lat >= 0.02:
+                z_anchor = min(max(float(z_min_w), 12.0), 32.0)
+                z_end = min(48.0, z_anchor + 14.0)
+                fin = np.isfinite(bh_cell_vs)
+                w_vert = np.zeros_like(z_grid)
+                w_vert[z_grid <= z_anchor] = 1.0
+                tr = (z_grid > z_anchor) & (z_grid <= z_end)
+                if np.any(tr):
+                    w_vert[tr] = 1.0 - 0.5 * (1.0 - np.cos(np.pi * (z_grid[tr] - z_anchor) / (z_end - z_anchor)))
+                w_eff = w_lat * w_vert
+                vs_col[fin] = (1.0 - w_eff[fin]) * vs_col[fin] + w_eff[fin] * bh_cell_vs[fin]
         col_profiles.append(vs_col)
         valid_x_m.append(float(x_ctr_m))
 
@@ -239,24 +254,53 @@ def build_calibrated_elastic_fields(
     dz_sim: float,
     vm,
     pozo_on: bool = True,
+    x_grid_m: np.ndarray = None,
+    s_start_m: float = 0.0,
+    projected_wells: list = None,
+    vp_vs_unsat: float = 1.85,
 ) -> tuple:
     """
-    Constructs depth-calibrated 2D Vp(x, z) and rho(x, z) from Down-Hole Vp/Vs and density
-    at shallow depths transitioning smoothly to crystalline basement properties at depth.
+    Constructs depth- and corridor-calibrated 2D Vp(x, z), rho(x, z), Vp/Vs(x, z), and z_NF(x).
+    When corridor wells are provided, Vp/Vs transitions across the interpolated water table
+    z_NF(x) and reduces toward vp_vs_unsat in mapped volcanic lava packages.
     """
     nz, nx = vs_model.shape
-    z = np.arange(nz, dtype=np.float32)[:, None] * np.float32(dz_sim)
-    if pozo_on:
-        w_shallow = 0.5 * (1.0 - np.tanh((z - np.float32(280.0)) / np.float32(140.0)))
-        vp_vs_z = np.float32(vm.vp_vs_roca) + (np.float32(vm.vp_vs_sedimento) - np.float32(vm.vp_vs_roca)) * w_shallow
-        vp_model = (vs_model * vp_vs_z).astype(np.float32)
+    z_1d = np.arange(nz, dtype=np.float64) * float(dz_sim)
+    z = z_1d[:, None]
+    x_ax = np.asarray(x_grid_m, dtype=np.float64) if x_grid_m is not None else np.arange(nx, dtype=np.float64)
+
+    if pozo_on and projected_wells and any(pw.get("is_corridor", False) for pw in projected_wells):
+        z_nf_x = interpolate_water_table_along_x(x_ax, s_start_m, projected_wells)
+        lava_frac = build_corridor_lava_fraction_grid(x_ax, z_1d, s_start_m, projected_wells)
+
+        w_shallow = 0.5 * (1.0 - np.tanh((z - 280.0) / 140.0))
+        w_sat = 0.5 * (1.0 + np.tanh((z - z_nf_x[None, :]) / 8.0))
+        vp_vs_uns = max(1.45, float(vp_vs_unsat))
+        vp_vs_sat = float(vm.vp_vs_sedimento) * (1.0 - lava_frac) + vp_vs_uns * lava_frac
+        vp_vs_near = vp_vs_uns + (vp_vs_sat - vp_vs_uns) * w_sat
+        vp_vs_2d = np.maximum(float(vm.vp_vs_roca) + (vp_vs_near - float(vm.vp_vs_roca)) * w_shallow, 1.45).astype(np.float32)
+
+        vp_model = (vs_model * vp_vs_2d).astype(np.float32)
+        rho_gardner = (310.0 * (vp_model ** 0.25)).astype(np.float32)
+        rho_near = (float(vm.densidad_superficie_kgm3) * (1.0 - 0.5 * lava_frac) + 2550.0 * (0.5 * lava_frac)).astype(np.float32)
+        rho_model = (rho_gardner + (rho_near - rho_gardner) * w_shallow.astype(np.float32)).astype(np.float32)
+    elif pozo_on:
+        z_f = z.astype(np.float32)
+        w_shallow = 0.5 * (1.0 - np.tanh((z_f - np.float32(280.0)) / np.float32(140.0)))
+        vp_vs_col = np.float32(vm.vp_vs_roca) + (np.float32(vm.vp_vs_sedimento) - np.float32(vm.vp_vs_roca)) * w_shallow
+        vp_vs_2d = np.repeat(vp_vs_col, nx, axis=1).astype(np.float32)
+        vp_model = (vs_model * vp_vs_2d).astype(np.float32)
         rho_gardner = (310.0 * (vp_model ** 0.25)).astype(np.float32)
         rho_shallow = np.float32(vm.densidad_superficie_kgm3)
         rho_model = (rho_gardner + (rho_shallow - rho_gardner) * w_shallow).astype(np.float32)
+        z_nf_x = np.full(nx, 28.0, dtype=np.float64)
     else:
-        vp_model = (vs_model * np.float32(1.73)).astype(np.float32)
+        vp_vs_2d = np.full((nz, nx), 1.73, dtype=np.float32)
+        vp_model = (vs_model * vp_vs_2d).astype(np.float32)
         rho_model = (310.0 * (vp_model ** 0.25)).astype(np.float32)
-    return vp_model, rho_model
+        z_nf_x = np.full(nx, 28.0, dtype=np.float64)
+
+    return vp_model, rho_model, vp_vs_2d, z_nf_x
 
 
 def run_pipeline(cfg):
@@ -308,19 +352,72 @@ def run_pipeline(cfg):
 
     pozo_cfg = getattr(real, "pozo", None)
     pozo_on = bool(getattr(pozo_cfg, "habilitar", True))
+    multi_pozo_on = bool(getattr(pozo_cfg, "usar_multi_pozos", True))
     inv_on = bool(getattr(pozo_cfg, "inversion_dispersion", True))
+    inv_dom_on = bool(getattr(pozo_cfg, "inversion_por_dominios", True))
+    anchor_decay_m = float(getattr(pozo_cfg, "radio_anclaje_downhole_m", 4000.0))
+    vp_vs_unsat = float(getattr(pozo_cfg, "vp_vs_no_saturado", 1.85))
 
     print(f"Archivos a procesar: {len(file_list)}")
     print(f"Fs={fs_orig} Hz, dx_fibra={dx_fiber:.3f} m, dx_terreno={dx:.3f} m (factor OPGW={slack_factor:.4f}), canales={metadata.num_channels}")
 
     bh_proj = None
+    projected_wells = []
+    s_win_start_m = 0.0
+    s_win_end_m = float(num_channels * dx)
     loc_c0, loc_c1 = 0, min(num_channels, 800)
+    sons_c0, sons_c1 = None, None
+    bends_in_window = []
     if geom is not None:
+        s_win_start_m = float(geom.channel_to_ground_distance(channel_start))
+        s_win_end_m = float(geom.channel_to_ground_distance(channel_start + num_channels - 1))
+        bends_in_window = [
+            b for b in geom.detect_bends(15.0)
+            if s_win_start_m <= float(b["s_ground_m"]) <= s_win_end_m
+        ]
         bh_proj = geom.project_point_to_cable(BOREHOLE_META["lat"], BOREHOLE_META["lon"])
         loc_mid = int(round(bh_proj["approx_channel"])) - channel_start
         half_w = min(400, num_channels // 2)
         loc_c0 = max(0, min(num_channels - 2 * half_w, loc_mid - half_w))
         loc_c1 = min(num_channels, loc_c0 + 2 * half_w)
+
+        if multi_pozo_on:
+            projected_wells = project_wells_to_geometry(geom)
+            with open(f"{output_dir}/csv/0_catalogo_pozos.csv", "w", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=[
+                    "well_id", "nombre", "rol", "tipo_dato", "lat", "lon", "elev_msnm",
+                    "prof_m", "nf_m", "dist_cable_m", "lado", "s_km", "ch_aprox",
+                    "pct_lava", "techo_lava_m", "fosil_marino",
+                ])
+                w.writeheader()
+                for pw in projected_wells:
+                    well_obj = pw["well"]
+                    w.writerow({
+                        "well_id": well_obj.well_id,
+                        "nombre": well_obj.name,
+                        "rol": well_obj.role,
+                        "tipo_dato": well_obj.data_type,
+                        "lat": f"{well_obj.lat:.6f}",
+                        "lon": f"{well_obj.lon:.6f}",
+                        "elev_msnm": f"{well_obj.elevation_m:.1f}" if well_obj.elevation_m is not None else "",
+                        "prof_m": f"{well_obj.total_depth_m:.2f}",
+                        "nf_m": f"{well_obj.water_table_m:.2f}" if well_obj.water_table_m is not None else "",
+                        "dist_cable_m": f"{pw['dist_m']:.0f}",
+                        "lado": pw["side"],
+                        "s_km": f"{pw['s_km']:.2f}",
+                        "ch_aprox": f"{pw['approx_channel']:.0f}",
+                        "pct_lava": f"{well_obj.lava_fraction_pct:.1f}",
+                        "techo_lava_m": f"{well_obj.top_lava_m:.2f}" if well_obj.top_lava_m is not None else "",
+                        "fosil_marino": "SI" if well_obj.has_marine_fossils else "NO",
+                    })
+            n_corr = sum(1 for pw in projected_wells if pw["is_corridor"])
+            print(f"Catálogo multi-pozo cargado: {len(projected_wells)} pozos ({n_corr} en corredor <= 2.5 km, {len(projected_wells) - n_corr} control regional)")
+            if pozo_on and s_win_end_m >= 16500.0:
+                c_s0 = max(0, int(round(geom.ground_distance_to_channel(15000.0))) - channel_start)
+                if num_channels - c_s0 >= 400:
+                    sons_c0, sons_c1 = c_s0, num_channels
+                    print(f"Ventana dominio NE Sonsonate/Izalco activada: ch {channel_start + sons_c0}-{channel_start + sons_c1 - 1}")
+
         print(
             f"Pozo Acajutla: a {bh_proj['dist_m']:.0f} m del trazado (s={bh_proj['s_ground_m']/1000:.2f} km, "
             f"ch ~{bh_proj['approx_channel']:.0f}); ventana local ch {channel_start + loc_c0}-{channel_start + loc_c1}"
@@ -332,6 +429,7 @@ def run_pipeline(cfg):
             borehole_meta=BOREHOLE_META,
             borehole_proj=bh_proj,
             save_path=f"{output_dir}/0_mapa_cable_etesal_pozo.png",
+            projected_wells=projected_wells if multi_pozo_on else None,
         )
 
     vm_cfg = real.modelo_velocidad
@@ -346,6 +444,9 @@ def run_pipeline(cfg):
     fk_local_accum = None
     fk_local_f = None
     fk_local_k = None
+    fk_sons_accum = None
+    fk_sons_f = None
+    fk_sons_k = None
     qc_diag = None
     qc_opgw_summary = []
     qc_valid_first = None
@@ -420,6 +521,13 @@ def run_pipeline(cfg):
                 fk_local_f, fk_local_k = lf_bb, lk_bb
             else:
                 fk_local_accum += lp_bb
+            if sons_c0 is not None and sons_c1 is not None:
+                sp_bb, sf_bb, sk_bb = compute_fk_power(bp_bb[:, sons_c0:sons_c1], dt=dt_bb, dx=dx)
+                if fk_sons_accum is None:
+                    fk_sons_accum = sp_bb.copy()
+                    fk_sons_f, fk_sons_k = sf_bb, sk_bb
+                else:
+                    fk_sons_accum += sp_bb
 
         if getattr(vm_cfg, "origen_modelo", "manual") == "datos":
             for wi, (w0, w1) in enumerate(win_slices):
@@ -619,6 +727,13 @@ def run_pipeline(cfg):
     )
 
     vs_local_ms = None
+    inv_acaj = None
+    inv_sons = None
+    vs_sons_ms = None
+    vs30_sons_das = float("nan")
+    site_class_sons_das = ""
+    cr_ratio_sons = rayleigh_vs_ratio(0.32)
+
     if pozo_on and fk_local_accum is not None:
         mean_fk_loc = fk_local_accum / max(len(file_list), 1)
         if ignore_freqs:
@@ -629,7 +744,7 @@ def run_pipeline(cfg):
             mean_fk_loc, fk_local_f, fk_local_k, fmin=1.0, fmax=95.0, vmin_kms=0.15, vmax_kms=4.0, nv=220
         )
         loc_picks = {}
-        _, d_l, vs_l_kms, _, _ = extract_dispersion_and_1d_profile(
+        v_curve_acaj, d_l, vs_l_kms, _, _ = extract_dispersion_and_1d_profile(
             p_fv_l, f_l, v_l, depth_max_m=1000.0, dx_m=dx, aperture_m=(loc_c1 - loc_c0) * dx,
             picks_out=loc_picks, cr_vs_ratio=cr_ratio
         )
@@ -638,6 +753,51 @@ def run_pipeline(cfg):
             vs_local_ms = layered_to_grid(le, lv, depth_m)
         else:
             vs_local_ms = np.interp(depth_m, d_l, vs_l_kms * 1000.0)
+
+        if inv_on and inv_dom_on:
+            print("Ejecutando inversión 1D Rayleigh para Dominio SW (Acajutla)...")
+            t_ac = time.time()
+            inv_acaj = invert_rayleigh_dispersion_1d(
+                f_l, v_curve_acaj * 1000.0, depth_max_m=1000.0, use_borehole_prior=True,
+                domain="acajutla", max_nfev=35,
+            )
+            print(
+                f"  Dominio Acajutla ({time.time() - t_ac:.1f} s): RMS={inv_acaj.rms_misfit_ms:.1f} m/s "
+                f"({inv_acaj.rms_rel_pct:.1f}%), Vs30={inv_acaj.vs30_ms:.1f} m/s"
+            )
+
+        if inv_on and inv_dom_on and fk_sons_accum is not None and sons_c0 is not None and sons_c1 is not None:
+            mean_fk_sons = fk_sons_accum / max(len(file_list), 1)
+            if ignore_freqs:
+                half_bw = float(real.filtrado.ancho_banda_ignorar_hz)
+                for f_ign in ignore_freqs:
+                    mean_fk_sons[np.abs(fk_sons_f - float(f_ign)) <= half_bw, :] = 0.0
+            p_fv_s, f_s, v_s = compute_fv_spectrum(
+                mean_fk_sons, fk_sons_f, fk_sons_k, fmin=1.0, fmax=95.0, vmin_kms=0.15, vmax_kms=4.0, nv=220
+            )
+            sons_picks = {}
+            v_curve_sons, d_s, vs_s_kms, _, _ = extract_dispersion_and_1d_profile(
+                p_fv_s, f_s, v_s, depth_max_m=1000.0, dx_m=dx, aperture_m=(sons_c1 - sons_c0) * dx,
+                picks_out=sons_picks, cr_vs_ratio=cr_ratio_sons
+            )
+            if len(sons_picks.get('z_m', [])) >= 3:
+                le_s, lv_s = build_layered_profile(sons_picks['z_m'], sons_picks['vs_ms'], depth_max_m=1000.0)
+                vs_sons_ms = layered_to_grid(le_s, lv_s, depth_m)
+            else:
+                vs_sons_ms = np.interp(depth_m, d_s, vs_s_kms * 1000.0)
+            vs30_sons_das, site_class_sons_das = compute_vs30(depth_m, vs_sons_ms)
+
+            print("Ejecutando inversión 1D Rayleigh para Dominio NE (Sonsonate/Izalco)...")
+            t_sn = time.time()
+            inv_sons = invert_rayleigh_dispersion_1d(
+                f_s, v_curve_sons * 1000.0, depth_max_m=1000.0, use_borehole_prior=False,
+                domain="sonsonate", max_nfev=35,
+            )
+            print(
+                f"  Dominio Sonsonate ({time.time() - t_sn:.1f} s): RMS={inv_sons.rms_misfit_ms:.1f} m/s "
+                f"({inv_sons.rms_rel_pct:.1f}%), Vs30={inv_sons.vs30_ms:.1f} m/s"
+            )
+
         plot_borehole_local_validation(
             z_fine=depth_m,
             bh_vs=bh_vs,
@@ -651,6 +811,11 @@ def run_pipeline(cfg):
             ch_local_range=(channel_start + loc_c0, channel_start + loc_c1),
             borehole_proj=bh_proj or {"dist_m": 1553.0, "approx_channel": 426.0},
             save_path=f"{output_dir}/2_2_d_borehole_local_validation.png",
+            inv_acaj=inv_acaj,
+            inv_sons=inv_sons,
+            sons_das_vs=vs_sons_ms,
+            sons_ch_range=(channel_start + sons_c0, channel_start + sons_c1 - 1) if (sons_c0 is not None and sons_c1 is not None) else None,
+            corridor_wells=projected_wells if (multi_pozo_on and projected_wells) else None,
         )
 
     # Numeral 2.3: F-S
@@ -659,7 +824,7 @@ def run_pipeline(cfg):
     )
     plot_fs_spectrum(f_sel_s, s_skm, p_fs, save_path=f"{output_dir}/2_3_fs_spectrum.png")
     save_matrix_csv(f"{output_dir}/csv/2_3_fs_spectrum.csv", p_fs, s_skm, f_sel_s, "slowness_s_per_km", "freq_Hz")
-    del mean_fk_bb, fk_bb_accum, p_kf, p_fv, p_fs, fk_local_accum
+    del mean_fk_bb, fk_bb_accum, p_kf, p_fv, p_fs, fk_local_accum, fk_sons_accum
     gc.collect()
 
     n_files_done = len(file_list)
@@ -726,6 +891,7 @@ def run_pipeline(cfg):
     dz_sim = vm.paso_profundidad_m
 
     origen_modelo = getattr(vm, "origen_modelo", "manual")
+    x_bh_rel_m = (float(bh_proj["s_ground_m"]) - s_win_start_m) if bh_proj is not None else None
     if origen_modelo == "datos" and win_f_axis is not None:
         win_centers_m = [0.5 * (w0 + w1) * dx for (w0, w1) in win_slices]
         mean_wins = [wa / np.float32(n_files_done) for wa in win_accum]
@@ -739,6 +905,7 @@ def run_pipeline(cfg):
             ignore_bw=float(real.filtrado.ancho_banda_ignorar_hz),
             pozo_on=pozo_on, cr_ratio=cr_ratio,
             fallback_depth_m=depth_m, fallback_vs_ms=prof_for_2d,
+            x_bh_m=x_bh_rel_m, anchor_decay_m=anchor_decay_m,
         )
         del mean_wins
         fault_label = "Máximo gradiente lateral"
@@ -753,13 +920,19 @@ def run_pipeline(cfg):
         fault_label = "Falla supuesta"
     gc.collect()
 
+    x_sim_m = np.arange(nx, dtype=np.float64) * dx_sim
     flood_models = generate_velocity_flood_models(
         base_model=base_vel,
         fault_x_idx=fault_x_idx,
         sediment_is_left=sed_is_left,
         flood_offset_cells=vm.celdas_inundacion
     )
-    vp_model, rho_model = build_calibrated_elastic_fields(base_vel, dz_sim=dz_sim, vm=vm, pozo_on=pozo_on)
+    vp_model, rho_model, vp_vs_2d, z_nf_x = build_calibrated_elastic_fields(
+        base_vel, dz_sim=dz_sim, vm=vm, pozo_on=pozo_on,
+        x_grid_m=x_sim_m, s_start_m=s_win_start_m,
+        projected_wells=projected_wells if multi_pozo_on else None,
+        vp_vs_unsat=vp_vs_unsat,
+    )
     vp_flood = generate_velocity_flood_models(
         base_model=vp_model, fault_x_idx=fault_x_idx,
         sediment_is_left=sed_is_left, flood_offset_cells=vm.celdas_inundacion
@@ -780,7 +953,7 @@ def run_pipeline(cfg):
         fault_label=fault_label
     )
     for name, model in (("true_vel", base_vel), ("sediment_flood", flood_models.sediment_flood),
-                        ("rock_flood", flood_models.rock_flood)):
+                        ("rock_flood", flood_models.rock_flood), ("vp_vs_2d", vp_vs_2d)):
         save_matrix_csv(f"{output_dir}/csv/3_{name}.csv", model, np.arange(nz) * dz_sim / 1000.0,
                         np.arange(nx) * dx_sim / 1000.0, "depth_km", "distance_km")
 
@@ -954,6 +1127,27 @@ def run_pipeline(cfg):
             fault_label=fault_label,
         )
 
+    if geom is not None and multi_pozo_on and projected_wells:
+        pref_solver = "elastico" if "elastico" in rtm_results else solvers_to_run[0]
+        pref_label = "TSW-RTM Elástico P-SV 2D" if pref_solver == "elastico" else "TSW-RTM Acústico 2D"
+        elev_x = interpolate_elevation_along_x(x_sim_m, s_win_start_m, projected_wells)
+        plot_corridor_well_correlation(
+            base_vel=base_vel,
+            vp_vs_2d=vp_vs_2d,
+            rtm_image=rtm_results[pref_solver].laplacian_image,
+            dx=dx_sim,
+            dz=dz_sim,
+            s_start_m=s_win_start_m,
+            fault_x_idx=fault_x_idx,
+            z_nf_x=z_nf_x,
+            elev_x=elev_x,
+            projected_wells=projected_wells,
+            bends_s_m=[float(b["s_ground_m"]) for b in bends_in_window],
+            rtm_label=pref_label,
+            fault_label=fault_label,
+            save_path=f"{output_dir}/3_b_correlacion_pozos_vs2d.png",
+        )
+
     print("Cuantificando porcentajes de ondas emitidas, transmitidas y reflejadas...")
     ref_vel = flood_models.sediment_flood if sed_is_left else flood_models.rock_flood
     sim_energy = quantify_2d_wave_energy_partition(
@@ -1003,14 +1197,68 @@ def run_pipeline(cfg):
     )
     energy_rows = build_wave_energy_doc_rows(sim_energy, real_energy)
 
+    vp_vs_min_2d = float(vp_vs_2d.min())
+    vp_vs_max_2d = float(vp_vs_2d.max())
+    z_nf_min_m = float(z_nf_x.min())
+    z_nf_max_m = float(z_nf_x.max())
+
+    well_catalog_rows = []
+    for pw in projected_wells:
+        w = pw["well"]
+        well_catalog_rows.append({
+            "well_id": w.well_id,
+            "name": w.name,
+            "short_name": w.short_name,
+            "role": w.role,
+            "data_type": w.data_type,
+            "source": w.source,
+            "is_corridor": bool(pw["is_corridor"]),
+            "dist_m": float(pw["dist_m"]),
+            "side": str(pw["side"]),
+            "s_km": float(pw["s_km"]),
+            "approx_channel": int(round(pw["approx_channel"])),
+            "elevation_m": float(w.elevation_m) if w.elevation_m is not None else None,
+            "total_depth_m": float(w.total_depth_m),
+            "water_table_m": float(w.water_table_m) if w.water_table_m is not None else None,
+            "water_table_note": str(w.water_table_note),
+            "lava_pct": float(w.lava_fraction_pct),
+            "compact_lava_pct": float(w.compact_lava_pct),
+            "top_lava_m": float(w.top_lava_m) if w.top_lava_m is not None else None,
+            "has_marine_fossils": bool(w.has_marine_fossils),
+        })
+
+    def _inv_summary(inv_obj):
+        if inv_obj is None:
+            return None
+        return {
+            "domain": str(getattr(inv_obj, "domain_name", "global")),
+            "edges_m": inv_obj.edges_m.tolist(),
+            "vs_layers_ms": inv_obj.vs_layers_ms.tolist(),
+            "rms_ms": float(inv_obj.rms_misfit_ms),
+            "rms_rel_pct": float(inv_obj.rms_rel_pct),
+            "vs30_ms": float(getattr(inv_obj, "vs30_ms", float("nan"))),
+            "f_fit_min_hz": float(inv_obj.f_fit_min_hz),
+            "f_fit_max_hz": float(inv_obj.f_fit_max_hz),
+        }
+
+    # Sample lateral Vs(x, z) comparison between SW (first 2 km) and NE (last 2 km)
+    nx_sw = max(2, min(nx // 4, int(round(2000.0 / dx_sim))))
+    nx_ne = max(2, min(nx // 4, int(round(2000.0 / dx_sim))))
+    pseudo2d_sw_ne = {}
+    for z_chk in (30.0, 50.0, 100.0, 150.0, 200.0, 300.0):
+        iz_chk = min(nz - 1, int(round(z_chk / dz_sim)))
+        v_sw = float(np.mean(base_vel[iz_chk, :nx_sw]))
+        v_ne = float(np.mean(base_vel[iz_chk, -nx_ne:]))
+        pseudo2d_sw_ne[int(round(z_chk))] = (v_sw, v_ne, 100.0 * (v_ne / max(v_sw, 1.0) - 1.0))
+
     lado_sed = "izquierda" if sed_is_left else "derecha"
     parameters = [
-        ("Cable y geometría", "Ventana de canales analizada", f"{channel_start} – {channel_start + num_channels - 1} ({num_channels} canales)"),
+        ("Cable y geometría", "Ventana de canales analizada", f"{channel_start} – {channel_start + num_channels - 1} ({num_channels} canales; s = {s_win_start_m/1000:.2f}–{s_win_end_m/1000:.2f} km)"),
         ("Cable y geometría", "Espaciado nominal fibra / efectivo terreno", f"{dx_fiber:.3f} m / {dx:.3f} m (factor OPGW = {slack_factor:.4f})"),
-        ("Cable y geometría", "Calibración Pozo N.° 1 Acajutla", f"d = {bh_proj['dist_m']:.0f} m del trazado (ch ~{bh_proj['approx_channel']:.0f})" if bh_proj else "Desactivada"),
-        ("Modelo de velocidad", "Origen del modelo 2D", "Pseudo-2D calibrado (Pozo + DAS)" if origen_modelo == "datos" else "Manual (dos bloques)"),
+        ("Cable y geometría", "Calibración Down-Hole + red multi-pozo", f"Pozo N.º 1 d={bh_proj['dist_m']:.0f} m (ch ~{bh_proj['approx_channel']:.0f}); {len(well_catalog_rows)} pozos totales" if bh_proj else "Desactivada"),
+        ("Modelo de velocidad", "Origen del modelo 2D", f"Pseudo-2D calibrado (anclaje DH decaído σ={anchor_decay_m/1000:.1f} km + DAS)" if origen_modelo == "datos" else "Manual (dos bloques)"),
         ("Modelo de velocidad", "Rango de velocidades Vs en malla", f"{base_vel.min():.0f} – {base_vel.max():.0f} m/s"),
-        ("Modelo de velocidad", "Razón elástica Vp/Vs (somero → basamento)", f"{vm.vp_vs_sedimento:.2f} → {vm.vp_vs_roca:.2f}" if pozo_on else "1.73"),
+        ("Modelo de velocidad", "Razón elástica Vp/Vs (2D nivel freático + lavas)", f"{vp_vs_min_2d:.2f} – {vp_vs_max_2d:.2f} (NF = {z_nf_min_m:.1f}–{z_nf_max_m:.1f} m)" if pozo_on else "1.73"),
         ("Modelo de velocidad", "Horizonte de referencia lateral", f"x = {fault_x_idx * dx_sim / 1000.0:.2f} km ({fault_label.lower()})"),
         ("Modelo de velocidad", "Lado de menor velocidad somera", lado_sed),
         ("Modelo de velocidad", "Tamaño de la malla y profundidad", f"{nx} × {nz} celdas de {dx_sim:.2f} m × {dz_sim:g} m ({nz * dz_sim / 1000.0:g} km)"),
@@ -1120,6 +1368,26 @@ def run_pipeline(cfg):
         "loc_ch_start": int(channel_start + loc_c0),
         "loc_ch_end": int(channel_start + loc_c1),
         "coil_ranges": list(geom.coil_ranges) if geom is not None else [],
+        "s_win_start_km": float(s_win_start_m / 1000.0),
+        "s_win_end_km": float(s_win_end_m / 1000.0),
+        "multi_well_enabled": bool(multi_pozo_on and len(well_catalog_rows) > 0),
+        "well_catalog": well_catalog_rows,
+        "inv_acaj": _inv_summary(inv_acaj),
+        "inv_sons": _inv_summary(inv_sons),
+        "sons_ch_start": int(channel_start + sons_c0) if sons_c0 is not None else None,
+        "sons_ch_end": int(channel_start + sons_c1 - 1) if sons_c1 is not None else None,
+        "vs30_sons_das": float(vs30_sons_das),
+        "site_class_sons_das": str(site_class_sons_das),
+        "cr_ratio_sons": float(cr_ratio_sons),
+        "z_nf_range_m": (z_nf_min_m, z_nf_max_m),
+        "vp_vs_range_2d": (vp_vs_min_2d, vp_vs_max_2d),
+        "anchor_decay_m": float(anchor_decay_m),
+        "vp_vs_unsat": float(vp_vs_unsat),
+        "bends_in_window": [
+            {"s_km": float(b["s_ground_m"]) / 1000.0, "angle_deg": float(b["angle_deg"]), "ch": int(b.get("approx_channel", 0))}
+            for b in bends_in_window
+        ],
+        "pseudo2d_sw_ne": pseudo2d_sw_ne,
     }
 
     print("\nGenerando documento científico publicable RESULTADOS_DAS.docx...")

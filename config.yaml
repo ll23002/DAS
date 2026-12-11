@@ -2,19 +2,23 @@
 modo: [real, sintetico]
 
 real:
-  datos: ./Sismos/sismo1/   # carpeta con los archivos .h5 (o un solo archivo .h5)
+  datos: ./Sismos/sismo4/   # carpeta con los archivos .h5 (o un solo archivo .h5)
   resultados: resultados/real             # carpeta donde se guardan figuras y tablas
   max_archivos: null                      # null = usar todos; o un número para usar solo los primeros
 
   cable:
-    canal_inicial: 50                    # evita bobina y codos iniciales de S/E Acajutla (ch 0-85)
-    num_canales: 1500                     # cuántos canales analizar (tramo recto Acajutla-Sonsonate)
+    canal_inicial: 50                    # evita bobina y codos iniciales de S/E Acajutla (ch 0-50)
+    num_canales: 2450                     # corredor completo Acajutla-Sonsonate/Izalco (0.07-23.35 km); use 1500 para tramo corto original (0.07-14.31 km)
     archivo_geometria: ETESAL_data        # carpeta con shapefiles ETESAL (null para desactivar)
     corregir_dx_opgw: true                # aplica factor OPGW dx_terreno = dx_fibra / exceso
 
   pozo:
     habilitar: true                       # integra Pozo Down-Hole N. 1 Acajutla (0-50 m) y perfil híbrido
+    usar_multi_pozos: true                # integra catálogo de 11 pozos adicionales (12 en total: Acajutla-Sonsonate-Izalco + control regional)
     inversion_dispersion: true            # inversión 1D real de Rayleigh permitiendo inversiones de Vs
+    inversion_por_dominios: true          # inversión 1D separada para Acajutla (SW) y Sonsonate/Izalco (NE)
+    radio_anclaje_downhole_m: 4000.0      # radio gaussiano de decaimiento lateral del anclaje somero Down-Hole (m)
+    vp_vs_no_saturado: 1.85               # razón Vp/Vs sobre el nivel freático z_NF(x) y en lavas compactas
 
   filtrado:
     frecuencia_muestreo_hz: 50.0          # frecuencia a la que se reducen los datos
@@ -24,7 +28,7 @@ real:
     ancho_banda_ignorar_hz: 0.2           # margen +/- Hz alrededor de cada frecuencia a ignorar
 
   correlacion:
-    retardo_max_s: 8.0                    # tiempo máximo de la función de Green (se muestra de -T a +T)
+    retardo_max_s: 10.0                   # tiempo máximo de la función de Green (se muestra de -T a +T)
     num_fuentes_virtuales: 4              # cantidad de fuentes virtuales
     receptores_paso: 4                    # separación entre receptores (en canales)
     offset_forma_onda_km: auto            # distancia de la forma de onda en la figura (auto o un número en km)

@@ -391,6 +391,36 @@ def build_das_guide_docx(
     real_e = m.get("real_energy", {})
     fk_rows = m.get("fk_rows", [])
 
+    runtime_str = ""
+    s_win_start_km = float(m.get("s_win_start_km", 0.07))
+    s_win_end_km = float(m.get("s_win_end_km", s_win_start_km + n_ch * dx_ground / 1000.0))
+    multi_well_on = bool(m.get("multi_well_enabled", False))
+    well_catalog = list(m.get("well_catalog", []) or [])
+    n_wells_tot = len(well_catalog)
+    n_wells_corr = sum(1 for w in well_catalog if w.get("is_corridor"))
+    n_wells_reg = max(0, n_wells_tot - n_wells_corr)
+    inv_acaj = m.get("inv_acaj")
+    inv_sons = m.get("inv_sons")
+    sons_ch0 = m.get("sons_ch_start")
+    sons_ch1 = m.get("sons_ch_end")
+    vs30_sons_das = float(m.get("vs30_sons_das", float("nan")))
+    cls_sons_das = str(m.get("site_class_sons_das", ""))
+    cls_sons_es = _format_site_class(cls_sons_das, "es") if cls_sons_das else ""
+    cr_ratio_sons = float(m.get("cr_ratio_sons", 0.930))
+    z_nf_range = tuple(m.get("z_nf_range_m", (28.0, 28.0)))
+    vp_vs_range = tuple(m.get("vp_vs_range_2d", (1.85, 2.40)))
+    anchor_decay_m = float(m.get("anchor_decay_m", 4000.0))
+    bends_in_win = list(m.get("bends_in_window", []) or [])
+    pseudo2d_sw_ne = dict(m.get("pseudo2d_sw_ne", {}) or {})
+
+    has_multi_tbl = multi_well_on and len(well_catalog) > 0
+    tbl_qc_lbl = "Tabla 3" if has_multi_tbl else "Tabla 2"
+    tbl_vel_lbl = "Tabla 4" if has_multi_tbl else "Tabla 3"
+    tbl_eng_lbl = "Tabla 5" if has_multi_tbl else "Tabla 4"
+    has_corr_fig = os.path.exists(os.path.join(output_dir, "3_b_correlacion_pozos_vs2d.png"))
+    fig_rtm_lbl = "Figura 12" if has_corr_fig else "Figura 11"
+    fig_eng_lbl = "Figura 13" if has_corr_fig else "Figura 12"
+
     doc = Document()
 
     # Configure base style and academic page layout (1.0 in margins, running header/footer)
@@ -597,11 +627,15 @@ def build_das_guide_docx(
         p_title.paragraph_format.space_before = Pt(2)
         p_title.paragraph_format.space_after = Pt(6)
         p_title.paragraph_format.line_spacing = 1.15
-        rt = p_title.add_run(
+        title_txt = (
+            "Caracterización sísmica multi-pozo del subsuelo y migración en reversa temporal (TSW-RTM) "
+            "sobre fibra OPGW entre Acajutla y Sonsonate–Izalco mediante sensores acústicos distribuidos (DAS)"
+            if has_multi_tbl else
             "Caracterización sísmica del subsuelo y migración en reversa temporal (TSW-RTM) "
             "sobre infraestructura OPGW mediante sensores acústicos distribuidos (DAS) "
             "calibrados con sondeo Down-Hole en Acajutla, El Salvador"
         )
+        rt = p_title.add_run(title_txt)
         rt.font.name = FONT_BODY
         rt.font.size = Pt(15.5)
         rt.font.bold = True
@@ -618,9 +652,14 @@ def build_das_guide_docx(
         p_aff = doc.add_paragraph()
         p_aff.paragraph_format.space_after = Pt(8)
         ts_window_str = f", ventana {ts_start[:19]} a {ts_end[:19]}" if (ts_start and ts_end) else ""
+        wells_aff = (
+            f" y correlacionado con {n_wells_tot} perforaciones ({n_wells_corr} de corredor Acajutla–Sonsonate y {n_wells_reg} de control regional; MARN / SGG-CA / ANDA / Perforaciones Vivas)."
+            if has_multi_tbl else
+            " calibrado con el Pozo N.º 1 (C.E. Santa Águeda, MARN / SGG-CA)."
+        )
         raf = p_aff.add_run(
             f"¹ Análisis integrado de {n_files} registros continuos DAS ({total_dur_min:.1f} min totales{ts_window_str}; ETESAL Acajutla–Ateos, "
-            f"{datetime.now():%Y-%m-%d}) calibrado con el Pozo N.º 1 (C.E. Santa Águeda, MARN / SGG-CA)."
+            f"{datetime.now():%Y-%m-%d}){wells_aff}"
         )
         raf.font.name = FONT_SANS
         raf.font.size = Pt(8.8)
@@ -640,13 +679,26 @@ def build_das_guide_docx(
         r_rh.font.color.rgb = NAVY
 
         if math.isfinite(inv_rms):
-            if has_deep_lvz:
+            if inv_acaj is not None and inv_sons is not None:
+                inv_phrase = (
+                    f"La inversión 1D no lineal por matriz delta reducida (1.8–14.5 Hz) reduce el error global (RMS = **{inv_rms:.1f} m/s{rms_pct_inline}**) "
+                    f"al separarse por dominios geológicos: en **Acajutla (SW)** alcanza **RMS = {inv_acaj['rms_ms']:.1f} m/s** "
+                    f"({inv_acaj['rms_rel_pct']:.1f}%, V_{{s30}} = {inv_acaj['vs30_ms']:.1f} m/s) y en **Sonsonate/Izalco (NE)** alcanza "
+                    f"**RMS = {inv_sons['rms_ms']:.1f} m/s** ({inv_sons['rms_rel_pct']:.1f}%, V_{{s30}} = {inv_sons['vs30_ms']:.1f} m/s), "
+                    f"confirmando un fuerte gradiente lateral entre la cuenca marina-piroclástica costera y los paquetes lávicos del piedemonte. "
+                )
+                inv_phrase_en = (
+                    f". Separately, domain-partitioned delta-matrix Rayleigh inversion improves the global misfit (**{inv_rms:.1f} m/s{rms_pct_inline_en}**) "
+                    f"to **{inv_acaj['rms_ms']:.1f} m/s** in the SW Acajutla basin (**V_{{s30}} = {inv_acaj['vs30_ms']:.1f} m/s**) and "
+                    f"**{inv_sons['rms_ms']:.1f} m/s** in the NE Sonsonate–Izalco volcanic piedmont (**V_{{s30}} = {inv_sons['vs30_ms']:.1f} m/s**)"
+                )
+            elif has_deep_lvz:
                 inv_phrase = (
                     f"Una inversión 1D no lineal de ondas de Rayleigh con el método de matriz delta reducida reproduce la dispersión observada con un ajuste "
                     f"RMS de **{inv_rms:.1f} m/s{rms_pct_txt}** (1.8–14.5 Hz) e identifica la inversión de velocidad asociada a paleosuelos/tefras bajo la avalancha volcánica **s3a**. "
                 )
                 inv_phrase_en = (
-                    f"via fast delta-matrix Rayleigh inversion allowing velocity inversions (RMS misfit **{inv_rms:.1f} m/s{rms_pct_inline_en}**, "
+                    f" via fast delta-matrix Rayleigh inversion allowing velocity inversions (RMS misfit **{inv_rms:.1f} m/s{rms_pct_inline_en}**, "
                     f"recovering a low-velocity drop beneath unit **s3a**)"
                 )
             else:
@@ -655,26 +707,38 @@ def build_das_guide_docx(
                     f"con un ajuste RMS de **{inv_rms:.1f} m/s{rms_pct_txt}**, preservando la inversión somera del pozo (5–19 m) y convergiendo a un gradiente creciente bajo 50 m sin resolver capas delgadas profundas. "
                 )
                 inv_phrase_en = (
-                    f"via non-monotonic delta-matrix Rayleigh modeling (RMS misfit **{inv_rms:.1f} m/s{rms_pct_inline_en}**), preserving the shallow borehole LVZ (5–19 m) "
+                    f" via non-monotonic delta-matrix Rayleigh modeling (RMS misfit **{inv_rms:.1f} m/s{rms_pct_inline_en}**), preserving the shallow borehole LVZ (5–19 m) "
                     f"and converging to a smoothly increasing velocity gradient below 50 m"
                 )
         else:
             inv_phrase = ""
             inv_phrase_en = ""
 
+        multi_res_es = (
+            f"La integración de **{n_wells_tot} sondeos** ({n_wells_corr} en el corredor ≤2.5 km y {n_wells_reg} de control regional hasta 288 m) "
+            f"pondera lateralmente el anclaje somero del Down-Hole (σ = {anchor_decay_m/1000:.1f} km) y parametriza una razón elástica 2D "
+            f"V_{{p}}/V_{{s}}(x,z) = {vp_vs_range[0]:.2f}–{vp_vs_range[1]:.2f} guiada por la superficie freática interpolada y suavizada (z_{{NF}} = {z_nf_range[0]:.1f}–{z_nf_range[1]:.1f} m) y las coladas lávicas. "
+            if has_multi_tbl else ""
+        )
+        multi_res_en = (
+            f"Integrating **{n_wells_tot} boreholes** ({n_wells_corr} along the corridor up to 288 m depth plus {n_wells_reg} regional controls) "
+            f"provides spatially decayed shallow anchoring (σ = {anchor_decay_m/1000:.1f} km) and a 2D water-table/lava-guided V_{{p}}/V_{{s}}(x,z) field ({vp_vs_range[0]:.2f}–{vp_vs_range[1]:.2f}). "
+            if has_multi_tbl else ""
+        )
+
         add_body(
             f"Se presenta la caracterización sísmica somera y la migración bidimensional de ondas superficiales transmitidas (TSW-RTM) "
             f"a partir de **{n_files} archivos continuos de {file_dur_s:.0f} s ({total_dur_min:.1f} minutos totales)** registrados sobre el cable aéreo OPGW de transmisión eléctrica ETESAL "
             f"(Acajutla–Sonsonate–Ateos, **{total_f_km:.2f} km** ópticos sobre **{total_g_km:.2f} km** de trazado geográfico; "
-            f"**{n_tower_stations} puntos de apoyo / {n_tower_spans} vanos**, vano medio ~**{tower_span_mean_m:.0f} m**, de {n_towers} estructuras en el corredor). La georreferenciación del tramo analizado (**canales {ch0}–{ch1}**, **{n_ch} canales**) "
-            f"permite corregir el exceso geométrico de catenaria y bucles OPGW (**factor {slack:.4f}**, reduciendo el paso espacial aparente "
-            f"de Δx_{'{fibra}'} = **{dx_fiber:.3f} m** a Δx_{'{terreno}'} = **{dx_ground:.3f} m**) y ubicar el **Pozo Down-Hole N.º 1 de Acajutla** "
+            f"**{n_tower_stations} puntos de apoyo / {n_tower_spans} vanos**, vano medio ~**{tower_span_mean_m:.0f} m**, de {n_towers} estructuras en el corredor). La georreferenciación del tramo analizado (**canales {ch0}–{ch1}**, **{n_ch} canales**, s = **{s_win_start_km:.2f}–{s_win_end_km:.2f} km**) "
+            f"corrige el exceso geométrico de catenaria y bucles OPGW (**factor {slack:.4f}**, reduciendo el paso espacial aparente "
+            f"de Δx_{'{fibra}'} = **{dx_fiber:.3f} m** a Δx_{'{terreno}'} = **{dx_ground:.3f} m**) y ubica el **Pozo Down-Hole N.º 1 de Acajutla** "
             f"a **{bh_dist_m:.0f} m** perpendiculares frente al canal **~{bh_ch}**. El ensayo Down-Hole revela un suelo superficial blando "
-            f"(0–1.9 m, V_{{s}} = 137.3 m/s) sobre lahares e ignimbritas saturadas bajo el nivel freático (28 m, V_{{p}}/V_{{s}} ≈ 2.40, "
-            f"ρ ≈ 2350 kg/m³) y la avalancha de escombros del volcán de Santa Ana (techo litológico HQ 29.3–53.5 m; intervalo sísmico Down-Hole 29.6–50.0 m, V_{{s}} = 1063.4 m/s), con "
-            f"**V_{{s30}} = {vs30_bh:.1f} m/s ({cls_bh_es})**. Debido a la zona ciega somera del DAS (z < {z_min_res:.1f} m), la estimación DAS pura "
-            f"arroja V_{{s30}} = {vs30_das:.1f} m/s; al calibrar el perfil híbrido Pozo+DAS con la razón teórica c_{{R}}/V_{{s}} = {cr_ratio:.3f} "
-            f"(ν = 0.40) se obtiene un parámetro corregido **V_{{s30}} = {vs30_hyb:.1f} m/s ({cls_hyb_es})**. {inv_phrase}"
+            f"(0–1.9 m, V_{{s}} = 137.3 m/s) sobre lahares saturados bajo el nivel freático (28 m, V_{{p}}/V_{{s}} ≈ 2.40, "
+            f"ρ ≈ 2350 kg/m³) y la avalancha de escombros del volcán de Santa Ana (intervalo HQ 29.3–53.5 m; intervalo Down-Hole 29.6–50.0 m, V_{{s}} = 1063.4 m/s), con "
+            f"**V_{{s30}} = {vs30_bh:.1f} m/s ({cls_bh_es})**. Frente a la sobrestimación del DAS puro por la zona ciega (z < {z_min_res:.1f} m, V_{{s30}} = {vs30_das:.1f} m/s), "
+            f"el perfil híbrido calibrado Pozo+DAS en Acajutla (c_{{R}}/V_{{s}} = {cr_ratio:.3f}) restaura **V_{{s30}} = {vs30_hyb:.1f} m/s ({cls_hyb_es})**. "
+            f"{multi_res_es}{inv_phrase}"
             f"Finalmente, el modelo pseudo-2D calibrado se migra mediante **TSW-RTM dual (Acústico 2D vs. Elástico P-SV 2D de Levander)** "
             f"y se cuantifica la partición direccional de energía F-K (transmitida +x = {real_e.get('mean_fwd_pct', 0.0):.1f}% vs. "
             f"retrodispersada -x = {real_e.get('mean_bwd_pct', 0.0):.1f}%).",
@@ -682,7 +746,7 @@ def build_das_guide_docx(
         )
         p_kw = add_body(
             "**Palabras clave:** *Sensores acústicos distribuidos (DAS); fibra OPGW; interferometría sísmica; "
-            "dispersión de ondas Rayleigh; TSW-RTM elástico P-SV; Acajutla.*",
+            "dispersión de ondas Rayleigh; integración multi-pozo; TSW-RTM elástico P-SV; Acajutla–Sonsonate.*",
             space_after=6,
         )
 
@@ -701,20 +765,20 @@ def build_das_guide_docx(
             f"We present shallow subsurface seismic characterization and 2D Transmitted Surface Wave Reverse Time Migration (TSW-RTM) "
             f"derived from **{n_files} continuous {file_dur_s:.0f}-s DAS recordings ({total_dur_min:.1f} min total)** acquired along an aerial OPGW transmission line (ETESAL Acajutla–Ateos, "
             f"El Salvador; **{total_f_km:.2f} km** optical length over **{total_g_km:.2f} km** ground distance across **{n_tower_stations} distinct support stations / {n_tower_spans} spans**, mean span ~{tower_span_mean_m:.0f} m out of {n_towers} corridor structures). "
-            f"Shapefile georeferencing across **channels {ch0}–{ch1}** corrects the optical excess factor (**{slack:.4f}**, effective ground spacing "
+            f"Shapefile georeferencing across **channels {ch0}–{ch1}** (s = **{s_win_start_km:.2f}–{s_win_end_km:.2f} km**) corrects the optical excess factor (**{slack:.4f}**, effective ground spacing "
             f"Δx_{'{ground}'} = **{dx_ground:.3f} m**) and locates the **Acajutla Down-Hole Borehole** (**{bh_dist_m:.0f} m** perpendicular offset at "
             f"channel **~{bh_ch}**). Direct Down-Hole logs measure a very soft organic cap (0–1.9 m, V_{{s}} = 137.3 m/s) over saturated laharic deposits "
             f"below the 28 m water table (V_{{p}}/V_{{s}} ≈ 2.40) and the Santa Ana volcano debris-avalanche (HQ core 29.3–53.5 m; Down-Hole interval 29.6–50.0 m; **V_{{s30}} = {vs30_bh:.1f} m/s, {cls_bh_en}**). "
             f"Because DAS surface-wave dispersion resolves depths z ≥ {z_min_res:.1f} m, standalone DAS yields V_{{s30}} = {vs30_das:.1f} m/s, whereas "
-            f"our borehole-calibrated hybrid profile restores **V_{{s30}} = {vs30_hyb:.1f} m/s ({cls_hyb_en})** and explains higher-mode energy above 15 Hz "
-            f"{inv_phrase_en}. Dual **2D Acoustic** and **4th-order Levander Elastic P-SV** "
+            f"our borehole-calibrated hybrid profile restores **V_{{s30}} = {vs30_hyb:.1f} m/s ({cls_hyb_en})**{inv_phrase_en}. "
+            f"{multi_res_en}Dual **2D Acoustic** and **4th-order Levander Elastic P-SV** "
             f"TSW-RTM migration of the data-driven pseudo-2D model illustrates the physical suppression of downward dipole arcs under free-surface "
-            f"stress imaging.",
+            f"stress imaging and ties lateral velocity variations to mapped stratigraphic transitions.",
             space_after=4,
         )
         p_akw = add_body(
             "**Keywords:** *Distributed Acoustic Sensing (DAS); OPGW cable; seismic interferometry; Rayleigh-wave inversion; "
-            "elastic P-SV TSW-RTM; debris avalanche.*",
+            "multi-well correlation; elastic P-SV TSW-RTM; debris avalanche.*",
             space_after=8,
         )
         _add_paragraph_border_bottom(p_akw, color_hex="94A3B8", sz=6)
@@ -730,40 +794,74 @@ def build_das_guide_docx(
         )
         add_body(
             "Sin embargo, la aplicación cuantitativa de DAS sobre líneas eléctricas aéreas equipadas con cable compuesto fibra-tierra (**OPGW**, "
-            "*Optical Ground Wire*) en la planicie costera de Acajutla plantea cuatro desafíos geofísicos críticos que suelen ignorarse en flujos "
-            "convencionales: (1) el exceso longitudinal de fibra debido a la catenaria entre torres y bobinas de reserva en subestaciones, que "
-            "sobrestima sistemáticamente las velocidades aparentes si se emplea el paso óptico nominal; (2) la pérdida de sensibilidad superficial "
-            "por encima de la longitud de onda mínima resuelta (z < λ_{min}/2), particularmente crítica cuando existe un horizonte de "
-            "suelo blando muy somero; (3) la presencia de modos guiados estacionarios e inversiones de velocidad que limitan la regla monótona "
-            "z ≈ λ/2; y (4) las limitaciones cinemáticas de emplear propagadores acústicos escalares 2D en lugar de ecuaciones elastodinámicas P-SV "
-            "con superficie libre exacta (Levander, 1988; Li et al., 2020)."
+            "*Optical Ground Wire*) entre la planicie costera de Acajutla y el piedemonte de Sonsonate–Izalco plantea cuatro desafíos geofísicos críticos "
+            "que suelen ignorarse en flujos convencionales: (1) el exceso longitudinal de fibra debido a la catenaria entre torres y bobinas de reserva "
+            "en subestaciones, que sobrestima sistemáticamente las velocidades aparentes si se emplea el paso óptico nominal; (2) la pérdida de sensibilidad "
+            "superficial por encima de la longitud de onda mínima resuelta (z < λ_{min}/2), crítica cuando existe un suelo blando muy somero y variable lateralmente; "
+            "(3) la transición estratigráfica lateral desde una cuenca costera de sedimentos marinos y piroclastos hasta coladas masivas de lava volcánica, "
+            "donde extrapolar un único sondeo somero induciría sesgos severos; y (4) las limitaciones cinemáticas de emplear propagadores acústicos escalares 2D "
+            "en lugar de ecuaciones elastodinámicas P-SV con superficie libre exacta y razón V_{p}/V_{s}(x,z) realista (Levander, 1988; Li et al., 2020)."
+        )
+        intro_wells_txt = (
+            f", el control litológico e hidrogeológico de **{n_wells_tot} sondeos** ({n_wells_corr} pozos a ≤2.5 km del trazado hasta 288 m de profundidad "
+            f"y {n_wells_reg} pozos de control regional, incluido registro eléctrico SP/resistividad en Metalío; Díaz, 1974; Franco Medina, 2013; ANDA, 2024; Machuca Gómez, s.f.)"
+            if has_multi_tbl else ""
         )
         add_body(
             "En este estudio integramos directamente la cartografía oficial del tendido OPGW de **ETESAL** (Acajutla–Ateos), las mediciones "
-            "sísmicas **Down-Hole** (0–50 m; Mondet, 2019) y el registro litológico de núcleo **HQ** (0–70 m; Hernández, 2019) del **Pozo N.º 1 C.E. Santa Águeda**, "
-            "un algoritmo de modelado e inversión 1D de Rayleigh por matriz delta reducida (Dunkin, 1965; Buchen & Ben-Hador, 1996) y un motor dual "
-            "de migración **TSW-RTM acústico y elástico P-SV** calibrado in situ."
+            "sísmicas **Down-Hole** (0–50 m; Mondet, 2019) y el registro litológico de núcleo **HQ** (0–70 m; Hernández, 2019) del **Pozo N.º 1 C.E. Santa Águeda**"
+            f"{intro_wells_txt}, un algoritmo de modelado e inversión 1D de Rayleigh por matriz delta reducida (Dunkin, 1965; Buchen & Ben-Hador, 1996) "
+            "y un motor dual de migración **TSW-RTM acústico y elástico P-SV** calibrado in situ."
         )
 
         # 2. MARCO GEOLÓGICO Y GEOMETRÍA DAS-OPGW
-        add_section("2. Marco geológico y geometría del arreglo DAS-OPGW")
+        add_section("2. Marco geológico, red multi-pozo y geometría del arreglo DAS-OPGW")
         add_body(
-            "El corredor costero de Acajutla se asienta sobre la facies distal de la **avalancha de escombros del volcán de Santa Ana** "
-            "(miembro **s3a**, *Tobas Color Café* de la Formación San Salvador; edad <57 ka según Rose et al., 1999; Siebert et al., 2004). "
-            "Este depósito catastrófico recorrió ~43 km desde el edificio volcánico con una razón H/L ≈ 0.05, invadió la línea de costa y dejó "
+            "El extremo suroeste del corredor (Acajutla) se asienta sobre la facies distal de la **avalancha de escombros del volcán de Santa Ana** "
+            "(miembro **s3a**, *Tobas Color Café* de la Formación San Salvador; Bosse et al., 1978; Pullinger, 1998; edad <57 ka según Rose et al., 1999; Siebert et al., 2004). "
+            "Este depósito recorrió ~43 km desde el edificio volcánico con una razón H/L ≈ 0.05, invadió la línea de costa y dejó "
             "un relieve irregular dominado por montículos de bloques lávicos (*hummocks*) intercalados con depresiones rellenas por flujos de "
-            "detritos laharíticos y sedimentos lacustrinos finos (**Q_{f}**; Hernández, 2019)."
+            "detritos laharíticos y sedimentos lacustrinos finos (**Q_{f}**; Hernández, 2019). Bajo s3a y los niveles de paleosuelos y tefras subyacentes (Kitamura, 2016; Hernández, 2019), "
+            "los pozos profundos de la cuenca costera (IVU 138 m, Col. La Magdalena 141 m y Acajutla N.º 5 133.2 m; Díaz, 1974; Franco Medina, 2013; ANDA, 2024) "
+            "atraviesan una potente secuencia de tobas, piroclastos con pómez y **sedimentos marinos fosilíferos (conchas y crustáceos entre 32 y 122 m)** sin alcanzar un basamento lávico masivo."
         )
+        if has_multi_tbl:
+            add_body(
+                "Hacia el noreste (s ≈ 15.8–23.9 km), el tendido asciende desde la planicie costera (~30–40 msnm) hacia el **piedemonte volcánico de Sonsonate–Izalco** "
+                "(171–429 msnm en los pozos San Andrés, San Felipe, Jardines de Sonsonate, Las Victorias, Santa Eugenia Norte y Las Palmeras). "
+                "En este dominio aparecen paquetes acumulados de **coladas de lava basáltica y andesítica compacta** (hasta 96 m continuos en Santa Eugenia Norte "
+                "de 18–114 m y 69 m basales de 219–288 m, encajonando un horizonte de 66 m de ceniza y arcilla entre 153 y 219 m; y coladas compactas sin "
+                "fracturamiento en Las Palmeras de 12–43 m), interrumpidos localmente por rellenos piroclástico-aluviales sin lavas en Jardines de Sonsonate (0% lava, 152.4 m). "
+                "Como control regional externo al trazado (d > 7 km), el pozo El Caulote en Metalío aporta registro eléctrico SP/resistividad (0–128 m) que "
+                "contrasta picos resistivos en lava fisurada (~60 Ω·pie, 12–18 m) frente a horizontes conductivos de arcilla y pómez (84–114 m), mientras San Alfonso "
+                "(Nahuizalco, 570 msnm) documenta la cobertura de tobas, aglomerados y escorias en el flanco volcánico alto (Tabla 2)."
+            )
+
+        bends_note = ""
+        bends_ne_range_str = "18.0–22.4 km"
+        if bends_in_win:
+            bends_ne = [b for b in bends_in_win if b["s_km"] > 5.0]
+            if bends_ne:
+                b_s_lo = min(b["s_km"] for b in bends_ne)
+                b_s_hi = max(b["s_km"] for b in bends_ne)
+                b_max_ang = max(b["angle_deg"] for b in bends_ne)
+                bends_ne_range_str = f"{b_s_lo:.1f}–{b_s_hi:.1f} km"
+                bends_note = (
+                    f" Entre s = **{b_s_lo:.1f} y {b_s_hi:.1f} km** el trazado presenta {len(bends_ne)} cambios azimutales ≥15° (hasta {b_max_ang:.1f}°) "
+                    "al aproximarse al piedemonte de Sonsonate, los cuales se documentan explícitamente en la interpretación direccional."
+                )
+
         add_body(
             f"La línea OPGW analizada parte desde la **Subestación ETESAL Acajutla** (canal 0; 13.5806° N, -89.8265° W) hacia el noreste "
             f"pasando por la **Subestación Sonsonate / Izalco** (23.38 km en trazado horizontal; bobinas identificadas entre los canales "
             f"{ch_sons0} y {ch_sons1}) hasta alcanzar la **Subestación ETESAL Ateos** ({total_g_km:.2f} km geográficos; canal terminal ~{ch_ateos} de "
             f"{total_ch_h5} canales totales a {fs_orig:g} Hz de muestreo). En el shapefile de ETESAL constan {n_towers} estructuras en el corredor de líneas "
             f"paralelas/ramales, de las cuales **{n_towers_online}** caen a ≤50 m de la traza OPGW analizada; al descontar {n_twin_towers} estructuras gemelas/doble circuito separadas ≤20 m entre sí, el tendido comprende **{n_tower_stations} puntos de apoyo distintos ({n_tower_spans} vanos aéreos)** sobre {total_g_km:.2f} km, con un vano promedio de "
-            f"~**{tower_span_mean_m:.0f} m** (mediana **{tower_span_median_m:.0f} m**, coherente con {total_g_km*1000.0/max(n_tower_spans, 1):.0f} m por vano). Los primeros {ch_acaj} canales (0–{ch_acaj * dx_fiber / 1000.0:.2f} km) corresponden al patio de bobinas de entrada y a dos codos pronunciados "
-            f"(59.9° en vtx 1 y 40.7° en vtx 2). Por ello, la ventana principal de análisis se fija en los **canales {ch0}–{ch1}** "
-            f"({n_ch} canales), un tramo sustancialmente rectilíneo sobre la avalancha s3a que pasa a solo **{bh_dist_m:.0f} m** del "
-            f"Pozo Down-Hole N.º 1 (proyectado en s = **{bh_s_km:.2f} km**, canal **~{bh_ch}**; Figura 1). Calibrando las distancias entre "
+            f"~**{tower_span_mean_m:.0f} m** (mediana **{tower_span_median_m:.0f} m**, coherente con {total_g_km*1000.0/max(n_tower_spans, 1):.0f} m por vano). Los primeros {ch_acaj} canales (0–{ch_acaj * dx_fiber / 1000.0:.2f} km) corresponden al patio de bobinas de entrada, seguidos por dos codos pronunciados "
+            f"(59.9° en vtx 1, ch ~50, y 40.7° en vtx 2, ch ~80). Por ello, la ventana principal de análisis se fija en los **canales {ch0}–{ch1}** "
+            f"({n_ch} canales, s = **{s_win_start_km:.2f}–{s_win_end_km:.2f} km**), evitando las bobinas de entrada en Acajutla y las de Sonsonate (ch {ch_sons0}). "
+            f"En el tramo costero, el cable pasa entre **La Magdalena** (851 m al NW, s = 1.69 km) y el **Pozo Down-Hole N.º 1 Santa Águeda** "
+            f"(**{bh_dist_m:.0f} m** al SE, s = **{bh_s_km:.2f} km**, canal **~{bh_ch}**; Figura 1).{bends_note} Calibrando las distancias entre "
             f"hitos físicos, el espaciamiento horizontal efectivo en terreno resulta:"
         )
         add_equation(
@@ -773,25 +871,32 @@ def build_das_guide_docx(
         )
         add_body(
             f"donde Δx_{'{fibra}'} = **{dx_fiber:.4f} m** y el factor de exceso OPGW en la ventana activa vale f_{'{OPGW}'} = **{slack:.4f}**, "
-            f"rindiendo Δx_{'{terreno}'} = **{dx_ground:.4f} m** (corrección de **-{(1.0 - 1.0/slack)*100:.1f}%** respecto al paso nominal)."
+            f"rindiendo Δx_{'{terreno}'} = **{dx_ground:.4f} m** (corrección de **-{(1.0 - 1.0/slack)*100:.1f}%** respecto al paso nominal); los parámetros integrados de adquisición, geometría OPGW, red de sondeos y modelado numérico se resumen en la Tabla 1."
         )
 
+        fig1_caption = (
+            f"Georreferenciación de la línea OPGW ETESAL (Acajutla–Sonsonate–Ateos, {total_g_km:.2f} km terrestres; {n_tower_stations} apoyos/{n_tower_spans} vanos) "
+            f"mostrando (a) el trazado regional y la red completa de {n_wells_tot} pozos, (b) el zoom Cuenca Acajutla (4 pozos flanqueando el cable) y "
+            f"(c) el zoom Piedemonte Sonsonate–Izalco (6 pozos ANDA y codos >15° en {bends_ne_range_str})."
+            if has_multi_tbl else
+            f"Georreferenciación de la línea OPGW ETESAL (Acajutla–Sonsonate–Ateos, {total_g_km:.2f} km terrestres; {n_tower_stations} apoyos/{n_tower_spans} vanos sobre traza de {n_towers} estructuras en el corredor) "
+            f"mostrando (a) el trazado regional completo con subestaciones y codos >15°, y (b) el corredor local Acajutla–Pozo donde "
+            f"el sondeo N.º 1 C.E. Santa Águeda se ubica a {bh_dist_m:.0f} m del canal ~{bh_ch}."
+        )
         add_figure(
             "0_mapa_cable_etesal_pozo.png",
             "Figura 1",
-            f"Georreferenciación de la línea OPGW ETESAL (Acajutla–Sonsonate–Ateos, {total_g_km:.2f} km terrestres; {n_tower_stations} apoyos/{n_tower_spans} vanos sobre traza de {n_towers} estructuras en el corredor) "
-            f"mostrando (a) el trazado regional completo con subestaciones y codos >15°, y (b) el corredor local Acajutla–Pozo donde "
-            f"el sondeo N.º 1 C.E. Santa Águeda se ubica a {bh_dist_m:.0f} m del canal ~{bh_ch}.",
-            width_in=6.4,
+            fig1_caption,
+            width_in=6.5,
         )
 
         # Tabla 1: Parámetros generales de adquisición, OPGW y Pozo
         modelo_desc = "modelo pseudo-2D derivado de datos" if origen_modelo == "datos" else "modelo paramétrico de dos bloques"
         t1_rows = [
             ("Sistema DAS y duración", f"{n_files} archivos HDF5 × {file_dur_s:.0f} s ({total_dur_min:.1f} min totales; {total_ch_h5} ch)", f"F_{{s}} original = {fs_orig:g} Hz → {fs_proc:g} Hz"),
-            ("Ventana activa y paso", f"Canales {ch0}–{ch1} ({n_ch} ch)", f"Δx_{{fibra}} = {dx_fiber:.3f} m | Δx_{{terreno}} = {dx_ground:.3f} m (×{slack:.4f})"),
+            ("Ventana activa y paso", f"Canales {ch0}–{ch1} ({n_ch} ch; s = {s_win_start_km:.2f}–{s_win_end_km:.2f} km)", f"Δx_{{fibra}} = {dx_fiber:.3f} m | Δx_{{terreno}} = {dx_ground:.3f} m (×{slack:.4f})"),
             ("Infraestructura OPGW", f"3 subestaciones; {n_tower_stations} apoyos ({n_tower_spans} vanos, vano ~{tower_span_mean_m:.0f} m; {n_towers} estr. corredor)", f"Trazado {total_g_km:.2f} km | Fibra {total_f_km:.2f} km"),
-            ("Pozo Down-Hole N.º 1", "13.580053° N, -89.804306° W (37 msnm)", f"Prof. DH = 50 m (núcleo HQ 70 m); NF = 28 m; d = {bh_dist_m:.0f} m (ch ~{bh_ch})"),
+            ("Red multi-pozo integrada", f"{n_wells_tot} pozos ({n_wells_corr} corredor ≤2.5 km; {n_wells_reg} control regional)" if has_multi_tbl else "Pozo Down-Hole N.º 1 (13.580053° N, -89.804306° W)", f"Sísmico DH: Sta. Águeda 0–50 m (d = {bh_dist_m:.0f} m, ch ~{bh_ch}); litología hasta 288 m" if has_multi_tbl else f"Prof. DH = 50 m (núcleo HQ 70 m); NF = 28 m; d = {bh_dist_m:.0f} m (ch ~{bh_ch})"),
             ("Malla TSW-RTM y fuente", f"{m.get('nx', 1500)} × {m.get('nz', 120)} celdas ({m.get('dx_sim', 9.5):.2f} × {m.get('dz_sim', 10.0):g} m)", f"Ricker f_{{0}} = {ricker_f0:g} Hz; Δt = {dt_sim:g} s; T = {max_lag_s:g} s; {modelo_desc}"),
         ]
         if cfl_ac_tbl or cfl_el_tbl:
@@ -803,11 +908,58 @@ def build_das_guide_docx(
             t1_rows.append(("Estabilidad FDTD (4.º orden)", "Criterio CFL y resolución mínima de malla", " | ".join(stab_parts)))
         add_booktabs_table(
             "Tabla 1",
-            "Resumen de parámetros instrumentales, duración del registro, geometría OPGW, sondeo de referencia y configuración numérica.",
+            "Resumen de parámetros instrumentales, duración del registro, geometría OPGW, red de sondeos y configuración numérica.",
             ("Componente", "Especificación / Cobertura", "Valores clave calibrados"),
             t1_rows,
             (1.70, 2.40, 2.50),
         )
+
+        # Tabla 2: Catálogo multi-pozo (solo si multi_well_enabled)
+        if has_multi_tbl:
+            role_labels = {
+                "corredor_acajutla": "Corredor SW",
+                "corredor_sonsonate": "Corredor NE",
+                "control_regional": "Control reg.",
+            }
+            dtype_labels = {
+                "downhole_sismico": "Down-Hole + HQ",
+                "litologia_anda": "Litología ANDA",
+                "litologia_registro_electrico": "Litología + SP/Res",
+            }
+            t2_cat_rows = []
+            for w in well_catalog:
+                elev_s = f"{w['elevation_m']:.0f}" if w["elevation_m"] is not None else "—"
+                nf_s = f"{w['water_table_m']:.1f}" if w["water_table_m"] is not None else "N/C"
+                top_l_s = f"{w['top_lava_m']:.1f}" if w["top_lava_m"] is not None else "—"
+                obs_parts = [dtype_labels.get(w["data_type"], w["data_type"])]
+                if w["has_marine_fossils"]:
+                    obs_parts.append("fósiles marinos")
+                if w["well_id"] == "santa_eugenia_norte":
+                    obs_parts.append("Horiz. ceniza/arcilla 153–219 m")
+                elif w["well_id"] == "jardines_sonsonate":
+                    obs_parts.append("0% lava")
+                elif w["well_id"] == "metalio":
+                    obs_parts.append("SP/Res 0–128 m")
+                t2_cat_rows.append((
+                    w["short_name"],
+                    role_labels.get(w["role"], w["role"]),
+                    f"{w['s_km']:.2f}",
+                    f"{w['dist_m']:.0f} ({w['side']})",
+                    elev_s,
+                    f"{w['total_depth_m']:.1f}",
+                    nf_s,
+                    f"{w['lava_pct']:.1f}% ({top_l_s})",
+                    "; ".join(obs_parts),
+                ))
+            add_booktabs_table(
+                "Tabla 2",
+                "Catálogo depurado de los 12 pozos proyectados sobre el trazado ETESAL Acajutla–Ateos. Nota: únicamente el Pozo N.º 1 Santa Águeda dispone de ensayo sísmico directo Down-Hole (Vs/Vp); los restantes aportan control litológico e hidrogeológico (N/C: N.E. marcado 0.00 sin confirmar; % lava incluye lavas compactas y areniscas/escorias fracturadas, con techo en m).",
+                ("Pozo", "Dominio", "s (km)", "Dist. cable", "Elev. (m)", "Prof. (m)", "N.E. (m)", "% Lava (techo)", "Tipo de dato / Rasgo"),
+                t2_cat_rows,
+                (0.95, 0.72, 0.45, 0.68, 0.48, 0.50, 0.48, 0.80, 1.54),
+                right_align_cols=(2, 3, 4, 5, 6, 7),
+                font_size_pt=7.5,
+            )
 
         # 3. DATOS Y METODOLOGÍA
         add_section("3. Datos y metodología")
@@ -829,7 +981,13 @@ def build_das_guide_docx(
             tmp_eq_dir,
         )
 
-        add_subsection("3.2 Dispersión F-K/F-V e inversión no lineal 1D de ondas de Rayleigh")
+        add_subsection("3.2 Dispersión F-K/F-V e inversión no lineal 1D de ondas de Rayleigh por dominios")
+        dom_inv_desc = (
+            " Para evitar mezclar el subsuelo costero con el piedemonte lávico, la inversión se ejecuta adicionalmente sobre dos subventanas locales independientes: "
+            "**Dominio SW (Acajutla)**, con anclaje Down-Hole en 0–50 m y priors amplios (σ = 0.30–0.42) alineados con IVU/La Magdalena hasta 160 m; y "
+            "**Dominio NE (Sonsonate/Izalco)**, sin anclaje costero, parametrizado con los contactos profundos de Santa Eugenia Norte (hasta 288 m)."
+            if (inv_acaj is not None and inv_sons is not None) else ""
+        )
         add_body(
             f"El espectro promedio de potencia F-K en banda ancha (suprimiendo armónicos estacionarios eléctricos en {ignore_str} Hz "
             "±0.2 Hz) se transforma al dominio frecuencia–velocidad de fase (v = f/|k|) y se extrae la curva de dispersión normal mediante "
@@ -837,7 +995,7 @@ def build_das_guide_docx(
             f"tres descripciones: (i) perfil escalonado DAS puro mediante mapeo λ/2 con razón calibrada c_{{R}}/V_{{s}} = "
             f"{cr_ratio:.3f} (Viktorov, 1967, para ν ≈ 0.40); (ii) perfil híbrido Pozo+DAS con transición cosenoidal en la zona ciega "
             f"superficial (<{z_min_res:.1f} m); y (iii) inversión 1D no lineal mediante mínimos cuadrados amortiguados de Tikhonov acoplados "
-            "al propagador exacto de matriz delta reducida (Dunkin, 1965; Buchen & Ben-Hador, 1996) sin restricción de monotonía:"
+            f"al propagador exacto de matriz delta reducida (Dunkin, 1965; Buchen & Ben-Hador, 1996) sin restricción de monotonía.{dom_inv_desc}"
         )
         add_equation(
             [
@@ -847,26 +1005,64 @@ def build_das_guide_docx(
             "3",
             tmp_eq_dir,
         )
+        add_body(
+            "donde D(f, c) es el determinante de dispersión por matriz delta reducida (componente X_{5} en superficie libre), "
+            "c_{M0}(m) y c_{obs} son las curvas de velocidad de fase modelada y observada del modo fundamental, m_{pozo} es el perfil "
+            "a priori con matriz de pesos W_{p} (y pesos de datos W_{d}), y λ_{s}∥Lm∥_{2}^{2} es el término de regularización de Tikhonov."
+        )
 
-        add_subsection("3.3 Interferometría sísmica y funciones de Green empíricas")
+        if has_multi_tbl:
+            add_subsection("3.3 Modelo pseudo-2D calibrado y campos elásticos 2D por nivel freático")
+            add_body(
+                f"En la construcción de V_{{s}}(x, z) mediante ventanas deslizantes F-V, el perfil Down-Hole de Santa Águeda (0–50 m, "
+                f"promediado armónicamente sobre la malla vertical de 10 m según Backus, 1962) no se extrapola de forma "
+                f"uniforme al piedemonte, sino ponderado por un decaimiento gaussiano lateral centrado en x_{{DH}} (σ_{{x}} = {anchor_decay_m/1000:.1f} km). "
+                f"Asimismo, la razón elástica V_{{p}}/V_{{s}}(x, z) y la densidad ρ(x, z) combinan la saturación bajo la superficie freática interpolada "
+                f"z_{{NF}}(x) ({z_nf_range[0]:.1f}–{z_nf_range[1]:.1f} m) y la fracción lávica suave f_{{lava}}(x, z) derivada de los {n_wells_corr} pozos del corredor "
+                "(los pozos litológicos no imponen valores duros de V_{s}):"
+            )
+            add_equation(
+                [
+                    r"$w_{\mathrm{ancla}}(x,z) = \exp\!\left(-\frac{(x-x_{\mathrm{DH}})^2}{2\sigma_x^2}\right) w_z(z)$",
+                    r"$\frac{V_p}{V_s}(x,z) = r_{\mathrm{roca}} + \left[r_{\mathrm{ns}} + \left(r_{\mathrm{sat}}(1-f_{\mathrm{lava}}) + r_{\mathrm{ns}} f_{\mathrm{lava}} - r_{\mathrm{ns}}\right)\sigma_{\mathrm{NF}}(x,z) - r_{\mathrm{roca}}\right] w_{\mathrm{som}}(z)$",
+                ],
+                "4",
+                tmp_eq_dir,
+            )
+            add_body(
+                "donde w_{z}(z) y w_{som}(z) son funciones suaves de transición vertical hacia el semiespacio profundo, σ_{NF}(x, z) es la "
+                "transición sigmoide de saturación bajo z_{NF}(x), y r_{roca}, r_{ns} y r_{sat} representan las razones V_{p}/V_{s} del basamento "
+                "profundo, del medio no saturado o lávico y de los sedimentos saturados calibrados con el Down-Hole."
+            )
+            eq_int_num, eq_wave_num, eq_img_num = "5", "6", "7"
+            sub_int_lbl, sub_rtm_lbl = "3.4", "3.5"
+        else:
+            eq_int_num, eq_wave_num, eq_img_num = "4", "5", "6"
+            sub_int_lbl, sub_rtm_lbl = "3.3", "3.4"
+
+        add_subsection(f"{sub_int_lbl} Interferometría sísmica y funciones de Green empíricas")
         add_body(
             "Mediante correlación cruzada normalizada apilada entre fuentes virtuales ubicadas en canales acoplados y los receptores a lo largo "
-            "del tramo se reconstruyen las componentes causal (t > 0) y acausal (t < 0) de la función de Green empírica (Aki, 1957; Wapenaar "
+            "del tramo se reconstruyen las componentes causal (τ > 0) y acausal (τ < 0) de la función de Green empírica (Aki, 1957; Wapenaar "
             f"et al., 2010), seguidas de un filtro direccional F-K en la ventana de velocidades aparentes de ondas superficiales ({fk_vmin:g}–{fk_vmax:g} m/s):"
         )
         add_equation(
             [
-                r"$G_{AB}(t) \propto -\frac{d}{dt} C_{AB}(t), \qquad C_{AB}(\tau) = \frac{1}{N}\sum_{k=1}^{N} \int \hat{d}_A^{(k)}(t)\,\hat{d}_B^{(k)}(t+\tau)\,dt$"
+                r"$G_{AB}(\tau) \propto -\frac{d}{d\tau} C_{AB}(\tau), \qquad C_{AB}(\tau) = \frac{1}{N}\sum_{k=1}^{N} \int d_{A,\mathrm{bl}}^{(k)}(t)\,d_{B,\mathrm{bl}}^{(k)}(t+\tau)\,dt$"
             ],
-            "4",
+            eq_int_num,
             tmp_eq_dir,
         )
+        add_body(
+            "donde τ es el tiempo de retardo y d_{A,bl}^{(k)}(t) denota la traza en el dominio temporal obtenida mediante transformada inversa "
+            "del espectro blanqueado de la Ecuación (2) en el registro k."
+        )
 
-        add_subsection("3.4 Migración TSW-RTM dual: propagador acústico vs. elástico P-SV 2D")
+        add_subsection(f"{sub_rtm_lbl} Migración TSW-RTM dual: propagador acústico vs. elástico P-SV 2D")
         add_body(
             "Siguiendo el método de inundación dual de velocidades (*Velocity Flood*; Li et al., 2020), el campo directo se propaga desde "
             "la fuente virtual en el modelo inundado lento y el registro observado invertido en tiempo se retropropaga desde la línea receptora "
-            "en el modelo inundado rápido, rodeados por una capa absorbente esponjosa de Cerjan (1985). Contrastamos dos motores numéricos "
+            "en el modelo inundado rápido, rodeados por una capa absorbente esponjosa de Cerjan et al. (1985). Contrastamos dos motores numéricos "
             "compilados en C/OpenMP:"
         )
         add_equation(
@@ -874,7 +1070,7 @@ def build_das_guide_docx(
                 r"$\mathrm{Acústico:}\quad \frac{1}{c^2}\frac{\partial^2 p}{\partial t^2} = \nabla^2 p \qquad (p|_{z=0}=0)$",
                 r"$\mathrm{Elástico\ P\text{-}SV:}\quad \rho\frac{\partial \mathbf{v}}{\partial t} = \nabla\cdot\boldsymbol{\sigma},\quad \frac{\partial\boldsymbol{\sigma}}{\partial t} = \mathbf{C}:\nabla\mathbf{v} \qquad (\sigma_{zz}=\sigma_{xz}=0|_{z=0})$",
             ],
-            "5",
+            eq_wave_num,
             tmp_eq_dir,
         )
         add_body(
@@ -888,8 +1084,12 @@ def build_das_guide_docx(
                 r"$I(x,z) = \frac{\sum_{s}\int_0^T F_s(x,z,t)\,B_s(x,z,t)\,dt}{\sqrt{\sum_s \int_0^T F_s^2(x,z,t)\,dt} + \epsilon}$",
                 r"$I_{\mathrm{el}}(x,z) = \frac{I(x,z)}{\max_x |I(x,z)| + 0.30\,\max_{x,z}|I|}$",
             ],
-            "6",
+            eq_img_num,
             tmp_eq_dir,
+        )
+        add_body(
+            "donde F_{s}(x, z, t) y B_{s}(x, z, t) son los campos de onda directo y retropropagado asociados a la fuente virtual s, "
+            "T es la duración de migración y ε es el término de estabilización (2% de la iluminación máxima)."
         )
         if cfl_ac_prose or cfl_el_prose:
             stab_txt = "; ".join(x for x in (
@@ -914,7 +1114,7 @@ def build_das_guide_docx(
         add_body(
             f"El control de calidad aplicado sobre el registro representativo identificó **{qc_valid}/{n_ch} canales válidos ({100*qc_valid/max(n_ch,1):.1f}%)**{qc_range_note} y "
             f"enmascaró **{qc_inv} canales ({100*qc_inv/max(n_ch,1):.1f}%)** antes de la correlación cruzada (Figura 2). Al cruzar esta "
-            "máscara con la posición de las torres, codos y cajas de empalme ETESAL en dicho registro (Tabla 2), las caídas de coherencia local se asocian con "
+            f"máscara con la posición de las torres, codos y cajas de empalme ETESAL en dicho registro ({tbl_qc_lbl}), las caídas de coherencia local se asocian con "
             "vanos aéreos expuestos a vibración eólica, cambios azimutales y puntos de anclaje en torres de celosía."
         )
         add_figure(
@@ -940,7 +1140,7 @@ def build_das_guide_docx(
                 for r in qc_summary
             ]
             add_booktabs_table(
-                "Tabla 2",
+                tbl_qc_lbl,
                 f"Clasificación física de canales en el archivo de referencia QC (ventana {ch0}–{ch1}) al cruzar con el trazado OPGW ETESAL.",
                 ("Categoría OPGW", "Canales", "% ventana", "Mecanismo físico dominante"),
                 t2_rows,
@@ -948,20 +1148,66 @@ def build_das_guide_docx(
                 right_align_cols=(1, 2),
             )
 
-        add_subsection("4.2 Espectros de dispersión, inversión de Rayleigh y validación con Pozo Acajutla")
+        add_subsection("4.2 Espectros de dispersión, inversión de Rayleigh por dominios y validación multi-pozo")
         inv_deep_desc = (
             "Asimismo, en profundidad recupera una caída de velocidad entre 50 y 70 m coincidente con las tefras/paleosuelos bajo la avalancha **s3a**."
             if has_deep_lvz
-            else f"Bajo los 50 m del sondeo, pese a admitir inversiones de velocidad en la parametrización, el ajuste de banda limitada (1.8–14.5 Hz) converge hacia un gradiente creciente con la profundidad hasta la sensibilidad conservadora (λ_{{máx}}/3 ≈ {z_cons_res:.0f} m; límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m), por debajo de la cual las capas profundas actúan como zona de transición y semiespacio de cierre suavizado."
+            else f"Bajo los 50 m del sondeo, pese a admitir inversiones de velocidad en la parametrización, el ajuste global de banda limitada (1.8–14.5 Hz) converge hacia un gradiente creciente con la profundidad hasta la sensibilidad conservadora (λ_{{máx}}/3 ≈ {z_cons_res:.0f} m; límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m), por debajo de la cual las capas profundas actúan como zona de transición y semiespacio de cierre suavizado."
         )
         add_body(
             "La Figura 3 muestra el espectro F-K en banda ancha tras la corrección geométrica Δx_{terreno}, revelando una cresta dispersiva "
             "definida entre ~1.0 km/s (altas frecuencias) y >2.2 km/s (bajas frecuencias). En el dominio frecuencia–velocidad de fase "
-            "(Figura 4a), la inversión por matriz delta reducida reproduce la rama fundamental M_{0}(f) en 1.8–14.5 Hz con un error "
+            "(Figura 4a), la inversión global por matriz delta reducida reproduce la rama fundamental M_{0}(f) en 1.8–14.5 Hz con un error "
             f"**RMS = {inv_rms:.1f} m/s{rms_pct_txt}** y demuestra que la banda energética horizontal en ~1.0–1.25 km/s por encima de 15 Hz coincide con la "
             f"transición hacia el primer modo superior **M_{{1}}(f)** mientras M_{{0}}(f) cae abruptamente hacia ~130–350 m/s al quedar confinado "
             f"en los primeros 1.9 m de suelo orgánico superficial. {inv_deep_desc}"
         )
+        if inv_acaj is not None or inv_sons is not None:
+            dom_parts = []
+            if inv_acaj is not None:
+                ac_vs = inv_acaj["vs_layers_ms"]
+                ac_edges = inv_acaj["edges_m"]
+                ac_lvz_txt = ""
+                if len(ac_vs) >= 7:
+                    has_ac_lvz = float(ac_vs[6]) < float(ac_vs[5]) or float(ac_vs[5]) < float(ac_vs[4])
+                    if has_ac_lvz:
+                        ac_lvz_txt = f"recuperando una inversión de velocidad en los estratos marinos/tefríticos (50–120 m: {ac_vs[5]:.0f}–{ac_vs[6]:.0f} m/s)."
+                    elif len(ac_vs) >= 10:
+                        ac_lvz_txt = (
+                            f"mostrando un perfil más lento en la secuencia marina/piroclástica profunda "
+                            f"(70–120 m: {ac_vs[6]:.0f} m/s; 120–160 m: {ac_vs[7]:.0f} m/s; 260–420 m: {ac_vs[9]:.0f} m/s, "
+                            "por debajo del basamento rígido del promedio global y del piedemonte NE)."
+                        )
+                    else:
+                        ac_lvz_txt = f"mostrando velocidades moderadas en la secuencia marina/piroclástica (50–120 m: {ac_vs[5]:.0f}–{ac_vs[6]:.0f} m/s)."
+                dom_parts.append(
+                    f"En el **Dominio SW (Acajutla, ch {loc_ch0}–{loc_ch1})**, la inversión local anclada al Down-Hole mejora sustancialmente el ajuste a "
+                    f"**RMS = {inv_acaj['rms_ms']:.1f} m/s ({inv_acaj['rms_rel_pct']:.1f}%)** con **V_{{s30}} = {inv_acaj['vs30_ms']:.1f} m/s**, {ac_lvz_txt}"
+                )
+            if inv_sons is not None:
+                sn_vs = inv_sons["vs_layers_ms"]
+                has_sn_sh_lvz = len(sn_vs) >= 2 and float(sn_vs[1]) < float(sn_vs[0])
+                has_sn_dp_lvz = len(sn_vs) >= 5 and float(sn_vs[4]) < float(sn_vs[3])
+                sn_sh_txt = (
+                    f"identifica un contraste somero con inversión de velocidad entre 18–55 m ({sn_vs[0]:.0f} → {sn_vs[1]:.0f} m/s, coherente con coladas lávicas sobre piroclastos en San Andrés/Las Palmeras)"
+                    if has_sn_sh_lvz else
+                    f"estima {sn_vs[0]:.0f}–{sn_vs[1]:.0f} m/s en los primeros 55 m"
+                )
+                sn_dp_txt = (
+                    f"y resuelve una caída de velocidad en 153–219 m ({sn_vs[4]:.0f} m/s frente a {sn_vs[3]:.0f} m/s suprayacente)."
+                    if has_sn_dp_lvz else
+                    f"y converge a un fuerte gradiente rígido entre 55 y 288 m ({sn_vs[2]:.0f} → {sn_vs[5]:.0f} m/s) consistente con las potentes coladas de Santa Eugenia Norte, sin aislar individualmente el estrato ceniza-arcilla de 153–219 m debido a la pérdida de sensibilidad vertical en capas delgadas encapsuladas bajo >130 m de lavas."
+                )
+                sn_ch_txt = f"ch {sons_ch0}–{sons_ch1}" if (sons_ch0 is not None and sons_ch1 is not None) else "tramo NE"
+                sn_cls_inv = _format_site_class("Clase B" if inv_sons["vs30_ms"] > 760 else "Clase C", "es")
+                dom_parts.append(
+                    f"En el **Dominio NE (Sonsonate/Izalco, {sn_ch_txt})**, la inversión alcanza un ajuste estrecho de "
+                    f"**RMS = {inv_sons['rms_ms']:.1f} m/s ({inv_sons['rms_rel_pct']:.1f}%)** y **V_{{s30}} = {inv_sons['vs30_ms']:.1f} m/s ({sn_cls_inv}; DAS puro λ/2: {vs30_sons_das:.1f} m/s)**; "
+                    f"{sn_sh_txt}, {sn_dp_txt}"
+                )
+            if dom_parts:
+                add_body(" ".join(dom_parts))
+
         add_figure(
             "2_1_fk_dispersion_c.png",
             "Figura 3",
@@ -972,18 +1218,19 @@ def build_das_guide_docx(
             "2_2_fv_and_1d_profile.png",
             "Figura 4",
             f"(a) Espectro F-V normalizado con la curva extraída v(f) y las curvas teóricas M_{{0}} (RMS = {inv_rms:.1f} m/s{rms_pct_inline}) y M_{{1}} de "
-            f"la inversión Rayleigh; (b) comparación del modelo 1D (0–1000 m; sensibilidad conservadora λ_{{máx}}/3 ≈ {z_cons_res:.0f} m y límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m) obtenido por λ/2, perfil híbrido Pozo+DAS "
+            f"la inversión Rayleigh global; (b) comparación del modelo 1D (0–1000 m; sensibilidad conservadora λ_{{máx}}/3 ≈ {z_cons_res:.0f} m y límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m) obtenido por λ/2, perfil híbrido Pozo+DAS "
             "e inversión no lineal sin restricción de monotonía.",
             width_in=6.35,
         )
         add_body(
-            f"La validación directa contra el ensayo Down-Hole (Figura 5 y Figura 6) explica por qué el DAS puro sobrestima V_{{s30}} "
-            f"(**{vs30_das:.1f} m/s, {cls_das_es}**): por debajo de λ_{{min}}/2 ≈ **{z_min_res:.1f} m**, el arreglo superficial resulta ciego "
+            f"La validación directa contra el ensayo Down-Hole (Figura 5 y Figura 6) explica por qué el DAS puro sobrestima V_{{s30}} en Acajutla "
+            f"(**{vs30_das:.1f} m/s, {cls_das_es}**): por encima de λ_{{min}}/2 ≈ **{z_min_res:.1f} m** (z < {z_min_res:.1f} m), el arreglo superficial resulta ciego "
             f"al estrato somero orgánico/lacustrino de 0–1.9 m (V_{{s}} = **137.3 m/s**), el cual por sí solo concentra el 31% del tiempo de "
             f"viaje en los primeros 30 m. Entre 10.3 y 50 m, las velocidades medidas en pozo (media armónica **946.7 m/s**, alcanzando "
             f"**1063.4 m/s** en el intervalo Down-Hole **s3a** de 29.6–50.0 m) concuerdan estrechamente con la ventana local DAS (ch {loc_ch0}–{loc_ch1}) y con el perfil "
             f"híbrido calibrado, el cual restaura **V_{{s30}} = {vs30_hyb:.1f} m/s ({cls_hyb_es})** frente al valor exacto de pozo "
-            f"**{vs30_bh:.1f} m/s ({cls_bh_es})**."
+            f"**{vs30_bh:.1f} m/s ({cls_bh_es})**. La representación complementaria en el dominio frecuencia–lentitud de fase se presenta en la Figura 7, "
+            f"mientras que el resumen numérico de las capas Down-Hole y las inversiones Rayleigh global y por dominios se compila en la {tbl_vel_lbl}."
         )
         add_figure(
             "2_2_c_vs30_depth_zoom.png",
@@ -992,18 +1239,20 @@ def build_das_guide_docx(
             f"(V_{{s30}} = {vs30_hyb:.1f} m/s), inversión Rayleigh y registro Down-Hole directo (V_{{s30}} = {vs30_bh:.1f} m/s).",
             width_in=5.3,
         )
-        fig6_lvz_note = (
-            "recuperando la inversión de velocidad en tefras bajo 53.5 m"
-            if has_deep_lvz
-            else "contrastado frente a las capas de tefras distales bajo 53.5 m en el testigo HQ"
+        fig6_cap = (
+            f"(a) Dominio SW Acajutla (0–150 m): Down-Hole medido, DAS local, perfil híbrido, inversión 1D Acajutla (RMS = {inv_acaj['rms_ms']:.1f} m/s) y "
+            "columnas litológicas de Acajutla; (b) Dominio NE Sonsonate–Izalco (0–300 m): DAS local NE, inversión 1D Sonsonate "
+            f"(RMS = {inv_sons['rms_ms']:.1f} m/s) y columnas con coladas lávicas y horizonte ceniza/arcilla en Sta. Eugenia Norte; "
+            "(c) razón V_{p}/V_{s} y coeficiente de Poisson ν del Down-Hole."
+            if (inv_acaj is not None and inv_sons is not None) else
+            f"(a) Validación directa entre los estratos del Pozo Acajutla, la dispersión local DAS frente al pozo (d = {bh_dist_m:.0f} m), "
+            "el perfil híbrido y la inversión Rayleigh; (b) razón V_{p}/V_{s} y coeficiente de Poisson ν medidos en pozo destacando la saturación bajo el nivel freático (28 m)."
         )
         add_figure(
             "2_2_d_borehole_local_validation.png",
             "Figura 6",
-            f"(a) Validación directa en 0–80 m entre los 7 estratos del Pozo Acajutla, la dispersión local DAS frente al pozo (d = {bh_dist_m:.0f} m), "
-            f"el perfil híbrido y la inversión Rayleigh ({fig6_lvz_note}); (b) razón V_{{p}}/V_{{s}} "
-            "y coeficiente de Poisson ν medidos en pozo destacando la saturación bajo el nivel freático (28 m).",
-            width_in=6.35,
+            fig6_cap,
+            width_in=6.5,
         )
         add_figure(
             "2_3_fs_spectrum.png",
@@ -1012,7 +1261,7 @@ def build_das_guide_docx(
             width_in=5.1,
         )
 
-        # Tabla 3: Columnas Down-Hole + Inversion 1D separada en resuelto vs extrapolado
+        # Tabla 3 o 4: Columnas Down-Hole + Inversiones 1D (Global y por Dominios)
         t3_rows = []
         for lyr in DOWNHOLE_LAYERS:
             t3_rows.append((
@@ -1021,7 +1270,7 @@ def build_das_guide_docx(
                 f"{lyr.vs_ms:.1f}",
                 f"{lyr.vp_vs:.2f} / {lyr.nu:.2f}",
                 f"{lyr.rho_kgm3:.0f}",
-                lyr.lithology,
+                f"DH Sta. Águeda: {lyr.lithology}",
             ))
         if inv_edges and inv_vs and len(inv_edges) > 6:
             z_cons_bound = min(float(inv_edges[-2]), max(130.0, z_cons_res))
@@ -1029,14 +1278,14 @@ def build_das_guide_docx(
             res_vs_vals, ext_vs_vals = [], []
             for a, b, v in zip(inv_edges[5:-1], inv_edges[6:], inv_vs[5:]):
                 if float(b) <= z_cons_bound + 1e-3 and float(b) < 1000.0:
-                    res_segs.append(f"{a:.0f}–{b:.0f} m: {v:.0f} m/s")
+                    res_segs.append(f"{a:.0f}–{b:.0f}: {v:.0f}")
                     res_vs_vals.append(float(v))
                 else:
-                    ext_segs.append(f"{a:.0f}–{b:.0f} m: {v:.0f} m/s")
+                    ext_segs.append(f"{a:.0f}–{b:.0f}: {v:.0f}")
                     ext_vs_vals.append(float(v))
             if not res_segs and ext_segs:
                 a0, b0, v0 = inv_edges[5], inv_edges[6], inv_vs[5]
-                res_segs.append(f"{a0:.0f}–{b0:.0f} m: {v0:.0f} m/s")
+                res_segs.append(f"{a0:.0f}–{b0:.0f}: {v0:.0f}")
                 res_vs_vals.append(float(v0))
                 ext_segs.pop(0)
                 ext_vs_vals.pop(0)
@@ -1048,7 +1297,7 @@ def build_das_guide_docx(
                     _fmt_vs_range(res_vs_vals),
                     "1.85–2.25",
                     "2320–2550",
-                    f"Inversión Rayleigh resuelta (criterio conservador λ_{{máx}}/3 ≈ {z_cons_res:.0f} m): {'; '.join(res_segs)}",
+                    f"Inv. Global resuelta (RMS {inv_rms:.1f} m/s): {'; '.join(res_segs)} m/s",
                 ))
             if ext_segs:
                 ext_bot = float(inv_edges[5 + len(res_segs)])
@@ -1058,16 +1307,39 @@ def build_das_guide_docx(
                     _fmt_vs_range(ext_vs_vals),
                     "1.85",
                     "2450–2580",
-                    f"Baja sensibilidad / cierre (>λ_{{máx}}/3; límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m): {'; '.join(ext_segs)}",
+                    f"Inv. Global cierre (>λ_{{máx}}/3; lím. λ_{{máx}}/2 ≈ {z_max_res:.0f} m): {'; '.join(ext_segs)} m/s",
                 ))
+        if inv_acaj is not None:
+            ac_e, ac_v = inv_acaj["edges_m"], inv_acaj["vs_layers_ms"]
+            ac_txt = "; ".join(f"{a:.0f}–{b:.0f}: {v:.0f}" for a, b, v in zip(ac_e[5:10], ac_e[6:11], ac_v[5:10]))
+            t3_rows.append((
+                "50–420 m (SW Acaj.)",
+                "1.90–2.35×V_{s}",
+                _fmt_vs_range(ac_v[5:10]),
+                "1.90–2.35",
+                "2240–2520",
+                f"Inv. Dominio Acajutla (RMS {inv_acaj['rms_ms']:.1f} m/s; V_{{s30}}={inv_acaj['vs30_ms']:.0f} m/s): {ac_txt} m/s",
+            ))
+        if inv_sons is not None:
+            sn_e, sn_v = inv_sons["edges_m"], inv_sons["vs_layers_ms"]
+            sn_txt = "; ".join(f"{a:.0f}–{b:.0f}: {v:.0f}" for a, b, v in zip(sn_e[:6], sn_e[1:7], sn_v[:6]))
+            t3_rows.append((
+                "0–288 m (NE Sons.)",
+                "1.90–2.25×V_{s}",
+                _fmt_vs_range(sn_v[:6]),
+                "1.90–2.25",
+                "2050–2520",
+                f"Inv. Dominio Sonsonate (RMS {inv_sons['rms_ms']:.1f} m/s; V_{{s30}}={inv_sons['vs30_ms']:.0f} m/s): {sn_txt} m/s",
+            ))
+
         add_booktabs_table(
-            "Tabla 3",
-            f"Parámetros sísmicos del Pozo Down-Hole N.º 1 (0–50.0 m; Mondet, 2019; unidad s3a de 29.6–50.0 m en Down-Hole y 29.3–53.5 m en núcleo HQ según Hernández, 2019) y modelo profundo Rayleigh (zona bien resuelta ≤λ_{{máx}}/3 ≈ {z_cons_res:.0f} m frente a zona de baja sensibilidad / cierre hasta límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m).",
-            ("Intervalo z", "V_{p} (m/s)", "V_{s} (m/s)", "V_{p}/V_{s} / ν", "ρ (kg/m³)", "Unidad geológica / Resolución"),
+            tbl_vel_lbl,
+            f"Parámetros sísmicos directos del Pozo Down-Hole N.º 1 (0–50.0 m; Mondet, 2019; s3a en DH 29.6–50.0 m / núcleo HQ 29.3–53.5 m según Hernández, 2019) e inversiones 1D de Rayleigh global y por dominios geológicos (criterio conservador λ_{{máx}}/3 ≈ {z_cons_res:.0f} m frente a límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m).",
+            ("Intervalo z / Dominio", "V_{p} (m/s)", "V_{s} (m/s)", "V_{p}/V_{s} / ν", "ρ (kg/m³)", "Unidad geológica / Modelo Rayleigh"),
             t3_rows,
-            (1.15, 0.72, 0.72, 0.90, 0.72, 2.39),
+            (1.18, 0.72, 0.72, 0.88, 0.72, 2.38),
             right_align_cols=(1, 2, 3, 4),
-            font_size_pt=8.2,
+            font_size_pt=8.0,
         )
 
         add_subsection("4.3 Interferometría de ruido ambiental y funciones de Green")
@@ -1080,7 +1352,7 @@ def build_das_guide_docx(
         add_figure(
             "5_ccf_green_src0.png",
             "Figura 8",
-            "Función de correlación cruzada apilada C(t), función de Green empírica dC/dt en ramas acausal | causal y traza sísmica 1D representativa.",
+            "Función de correlación cruzada apilada C(τ), función de Green empírica dC/dτ en ramas acausal | causal y traza sísmica 1D representativa.",
             width_in=6.35,
         )
         add_figure(
@@ -1090,16 +1362,25 @@ def build_das_guide_docx(
             width_in=5.5,
         )
 
-        add_subsection("4.4 Modelo pseudo-2D calibrado, migración TSW-RTM dual y partición energética")
+        add_subsection("4.4 Modelo pseudo-2D calibrado, correlación estratigráfica y migración TSW-RTM dual")
+        lat_contrast_txt = ""
+        if pseudo2d_sw_ne:
+            parts_swne = [
+                f"a {zk} m de {vals[0]:.0f} a {vals[1]:.0f} m/s ({vals[2]:+.1f}%)"
+                for zk, vals in sorted(pseudo2d_sw_ne.items()) if zk in (50, 100, 150, 200)
+            ]
+            if parts_swne:
+                joined_swne = ", ".join(parts_swne[:-1]) + " y " + parts_swne[-1] if len(parts_swne) > 1 else parts_swne[0]
+                lat_contrast_txt = f" A lo largo de la sección pseudo-2D (de SW Acajutla a NE Sonsonate), la velocidad de corte aumenta {joined_swne}."
+        anchor_desc = (
+            f"con decaimiento lateral gaussiano σ_{{x}} = {anchor_decay_m/1000:.1f} km desde el Pozo Down-Hole N.º 1 y razón elástica 2D V_{{p}}/V_{{s}}(x, z) = {vp_vs_range[0]:.2f}–{vp_vs_range[1]:.2f} guiada por nivel freático y coladas lávicas"
+            if has_multi_tbl else
+            "mediante promediado armónico de Backus (1962) sobre celdas de 10 m"
+        )
         add_body(
             f"La Figura 10 exhibe el modelo de velocidad **pseudo-2D construido a partir de los datos** (ventanas deslizantes F-V ancladas en superficie "
-            f"al pozo mediante promediado armónico de Backus (1962) sobre celdas de 10 m, abarcando V_{{s}} = **{v_min_2d:.0f}–{v_max_2d:.0f} m/s** y máximo gradiente "
-            f"lateral en x ≈ **{fault_x_km:.2f} km**), junto con las inundaciones laterales hacia ambos lados. Las migraciones resultantes (Figura 11) evidencian "
-            f"la diferencia física esencial entre ambos motores: mientras el propagador **Acústico 2D** (tiempo de cómputo "
-            f"**{runtimes.get('acustico', 0.0):.1f} s**) introduce arcos circulares de difracción vertical y oscilaciones de alta frecuencia bajo la línea receptora "
-            f"al aplicarse el filtro Laplaciano, el motor **Elástico P-SV 2D de Levander** (**{runtimes.get('elastico', 0.0):.1f} s**, V_{{p,max}} = **{vp_max_2d:.0f} m/s** "
-            f"con sub-pasos CFL estables) confina la energía a la profundidad física de penetración de Rayleigh y ofrece lóbulos laterales limpios libres de ruido superficial. "
-            f"Las secuencias temporales completas cuadro a cuadro pueden inspeccionarse en el Material Suplementario (Videos S1 y S2)."
+            f"{anchor_desc}, abarcando V_{{s}} = **{v_min_2d:.0f}–{v_max_2d:.0f} m/s** y máximo gradiente "
+            f"lateral en x ≈ **{fault_x_km:.2f} km**), junto con las inundaciones laterales hacia ambos lados.{lat_contrast_txt}"
         )
         add_figure(
             "3_das_flood_models.png",
@@ -1108,24 +1389,53 @@ def build_das_guide_docx(
             "(b) modelo de inundación izquierda para propagación directa y (c) modelo de inundación derecha para retropropagación.",
             width_in=5.8,
         )
+        if has_corr_fig:
+            add_body(
+                "La Figura 11 integra directamente los pozos del corredor sobre el modelo pseudo-2D V_{s}(x, z), el perfil topográfico en cota absoluta (msnm) y "
+                "la imagen migrada elástica P-SV. Se observa que el máximo gradiente lateral de V_{s}(x, z) y el aumento sostenido de rigidez por encima de ~1600–2400 m/s "
+                "entre 100 y 250 m de profundidad coinciden con el tránsito desde la cuenca costera marino-piroclástica de Acajutla hacia los paquetes lávicos "
+                "basáltico-andesíticos del piedemonte de Sonsonate–Izalco, mientras la superficie piezométrica asciende en cota absoluta siguiendo el relieve de 30 a 429 msnm."
+            )
+            add_figure(
+                "3_b_correlacion_pozos_vs2d.png",
+                "Figura 11",
+                f"Correlación geológica–geofísica integrada sobre el corredor OPGW (s = {s_win_start_km:.2f}–{s_win_end_km:.2f} km): "
+                "(a) columnas litológicas y nivel freático z_{NF}(x) sobre V_{s}(x, z) en profundidad (0–350 m); (b) sección estructural en cota absoluta (msnm) "
+                "mostrando el ascenso topográfico de la planicie costera al piedemonte volcánico; y (c) imagen migrada TSW-RTM superpuesta con contornos V_{p}/V_{s}(x, z) y pozos.",
+                width_in=6.5,
+            )
+
+        video_note = (
+            "Videos S1 y S2: 4_das_migrated_fault_image_acustico.mp4 y 4_das_migrated_fault_image_elastico.mp4"
+            if ("acustico" in runtimes and "elastico" in runtimes) else
+            "Material Suplementario MP4"
+        )
+        add_body(
+            f"Las migraciones resultantes ({fig_rtm_lbl}) evidencian la diferencia física esencial entre ambos motores: mientras el propagador **Acústico 2D** "
+            f"(tiempo de cómputo **{runtimes.get('acustico', 0.0):.1f} s**) introduce arcos circulares de difracción vertical y oscilaciones de alta frecuencia bajo la línea receptora "
+            f"al aplicarse el filtro Laplaciano, el motor **Elástico P-SV 2D de Levander** (**{runtimes.get('elastico', 0.0):.1f} s**, V_{{p,max}} = **{vp_max_2d:.0f} m/s** "
+            f"con sub-pasos CFL estables) confina la energía a la profundidad física de penetración de Rayleigh y ofrece lóbulos laterales limpios libres de ruido superficial. "
+            f"Las secuencias temporales completas cuadro a cuadro pueden inspeccionarse en el Material Suplementario ({video_note})."
+        )
+
         if os.path.exists(os.path.join(output_dir, "4_das_migrated_fault_comparison.png")):
             add_figure(
                 "4_das_migrated_fault_comparison.png",
-                "Figura 11",
+                fig_rtm_lbl,
                 "Comparación directa de las imágenes TSW-RTM finales superpuestas sobre V_{s}(x, z): (arriba) motor Acústico escalar 2D con filtrado "
-                "Laplaciano y (abajo) motor Elástico P-SV 2D de Levander calibrado con V_{p}/V_{s} de pozo y normalización horizontal por profundidad (Li et al., 2020).",
+                "Laplaciano y (abajo) motor Elástico P-SV 2D de Levander calibrado con V_{p}/V_{s}(x, z) multi-pozo y normalización horizontal por profundidad (Li et al., 2020).",
                 width_in=6.35,
             )
         else:
             add_figure(
                 "4_das_migrated_fault_image.png",
-                "Figura 11",
+                fig_rtm_lbl,
                 "Imagen migrada TSW-RTM final superpuesta sobre el modelo de velocidad de referencia.",
                 width_in=6.0,
             )
 
         add_body(
-            "La Tabla 4 y la Figura 12 comparan dos métricas energéticas distintas: (a) en la modelación sintética 2D mediante flujo de Poynting "
+            f"La {tbl_eng_lbl} y la {fig_eng_lbl} comparan dos métricas energéticas distintas: (a) en la modelación sintética 2D mediante flujo de Poynting "
             "sobre el plano de discontinuidad lateral, la energía transmitida más la reflejada suman el 100% del flujo incidente (balance cerrado de conservación); "
             "(b) en los datos reales DAS, las razones post/pre falla reportadas (**Energía media/canal transmitida post / incidente pre** y "
             "**Energía media/canal reflejada pre / incidente pre**) dividen densidades espectrales medias por canal entre subarreglos espacialmente separados "
@@ -1138,7 +1448,7 @@ def build_das_guide_docx(
                 for grp, pname, pval in parameters[:6]:
                     t4_rows.append((grp, pname, pval))
             add_booktabs_table(
-                "Tabla 4",
+                tbl_eng_lbl,
                 "Cuantificación de partición energética (flujo 2D de Poynting vs. F-K direccional DAS; en datos reales DAS las razones post/pre corresponden a energía media por canal y no a un balance cerrado de conservación) y parámetros de modelado.",
                 ("Dominio / Bloque", "Métrica o parámetro", "Valor medido / calibrado"),
                 t4_rows,
@@ -1147,7 +1457,7 @@ def build_das_guide_docx(
 
         add_figure(
             "4_3_wave_energy_partition.png",
-            "Figura 12",
+            fig_eng_lbl,
             "Balance porcentual de energía sísmica (a) mediante flujo de Poynting 2D a través del límite lateral frente a la cota escalar somera 1D (0–400 m), "
             "y (b) mediante separación direccional F-K (+x directa/transmitida vs. -x retrodispersada) sobre las funciones de Green reales DAS.",
             width_in=6.35,
@@ -1168,19 +1478,40 @@ def build_das_guide_docx(
             )
         )
         bias_phrase = (
-            f"sobreestimar la rigidez sísmica en ~{vs30_bias_pct:.0f}%"
+            f"una sobrestimación de ~{vs30_bias_pct:.0f}% en V_{{s30}}"
             if vs30_bias_pct > 1.0
-            else "sesgar la rigidez sísmica superficial"
+            else "un sesgo en la velocidad sísmica superficial V_{s30}"
         )
-        add_body(
-            f"**Sesgo superficial de V_{{s30}} e incertidumbre de extrapolación lateral:** La comparación con el Pozo N.º 1 demuestra que el límite de muestreo espacial "
-            f"de la fibra impide resolver directamente los primeros ~{z_min_res:.0f} m del subsuelo, precisamente donde una capa orgánico-lacustrina "
-            f"de 1.9 m con V_{{s}} = 137.3 m/s degrada la clasificación geotécnica del sitio a **{cls_bh_es} ({vs30_bh:.1f} m/s)**. Ignorar el estrato somero "
-            f"conduce a {bias_phrase} en evaluaciones de riesgo sísmico portuario. No obstante, dado que la avalancha de escombros **s3a** posee un relieve "
-            f"caótico (*hummocky*) con bloques rígidos discontinuos (como el horizonte lávico de 1.9–5.2 m a 1534.8 m/s) intercalados con depresiones lagunares, "
-            f"proyectar un perfil estratigráfico puntual a **{bh_dist_m:.0f} m** de distancia perpendicular introduce incertidumbre lateral en los espesores exactos "
-            f"someros bajo el tendido; por ello, el perfil híbrido representa una cota geotécnica calibrada de referencia más que una estratigrafía uniforme exacta."
-        )
+        if has_multi_tbl:
+            add_body(
+                f"**Variabilidad lateral cuantificada, zonificación de V_{{s30}} y contraste petrofísico multi-pozo:** En el extremo costero SW, la calibración directa "
+                f"con el Pozo Down-Hole N.º 1 demuestra que la zona ciega del DAS (<{z_min_res:.0f} m) impide muestrear el suelo orgánico de 1.9 m (V_{{s}} = 137.3 m/s), "
+                f"produciendo {bias_phrase} (**{vs30_das:.1f} m/s** frente a **{vs30_bh:.1f} m/s** medido y **{vs30_hyb:.1f} m/s** híbrido). "
+                f"Sin embargo, los {n_wells_tot} sondeos permiten superar la limitación de extrapolar un único pozo puntual a lo largo del trazado: "
+                f"en Acajutla el cable pasa flanqueado entre La Magdalena (851 m NW) y Santa Águeda (1553 m SE), mientras IVU (935 m NW) y Acajutla N.º 5 (1094 m NW) "
+                "confirman la continuidad lateral de sedimentos marinos y piroclásticos hasta 133–141 m sin basamento rígido. En contraste, el dominio NE de Sonsonate–Izalco "
+                "exhibe velocidades sustancialmente mayores y coladas lávicas masivas (hasta 64.6% de espesor lávico/escoriáceo en Santa Eugenia Norte y 48.6% en Las Palmeras), "
+                "pero también heterogeneidad local drástica como el relleno 100% piroclástico-aluvial de Jardines de Sonsonate (0% lava, probable paleocauce o sector de menor competencia)."
+            )
+            add_body(
+                "**Alcance metodológico de los pozos litológicos, codos de traza y registro eléctrico regional:** Debe destacarse explícitamente que únicamente el Pozo Santa Águeda "
+                "posee mediciones sísmicas directas Down-Hole; los 11 pozos adicionales aportan litología de perforación, niveles estáticos y, en Metalío, un registro eléctrico SP/resistividad "
+                "que ilustra el contraste petrofísico entre lavas someras resistivas (~60 Ω·pie) y arcillas/pómez profundas conductivas. Por ello, los pozos ANDA no se utilizan para fijar "
+                "velocidades sintéticas duras, sino para definir horizontes estructurales, restringir la inversión por dominios con priors amplios (σ = 0.30–0.45) y parametrizar la saturación "
+                "V_{p}/V_{s}(x, z) bajo el nivel freático sin contaminar la señal observada del DAS. Asimismo, en las trazas del piedemonte deben considerarse el gradiente topográfico "
+                f"acumulado (30 → 429 msnm) y los cambios azimutales ≥15° en {bends_ne_range_str} al interpretar velocidades aparentes en el extremo NE."
+            )
+        else:
+            add_body(
+                f"**Sesgo superficial de V_{{s30}} e incertidumbre de extrapolación lateral:** La comparación con el Pozo N.º 1 demuestra que el límite de muestreo espacial "
+                f"de la fibra impide resolver directamente los primeros ~{z_min_res:.0f} m del subsuelo, precisamente donde una capa orgánico-lacustrina "
+                f"de 1.9 m con V_{{s}} = 137.3 m/s degrada la clasificación geotécnica del sitio a **{cls_bh_es} ({vs30_bh:.1f} m/s)**. Ignorar el estrato somero "
+                f"produce {bias_phrase} en evaluaciones de riesgo sísmico portuario. No obstante, dado que la avalancha de escombros **s3a** posee un relieve "
+                f"caótico (*hummocky*) con bloques rígidos discontinuos (como el horizonte lávico de 1.9–5.2 m a 1534.8 m/s) intercalados con depresiones lagunares, "
+                f"proyectar un perfil estratigráfico puntual a **{bh_dist_m:.0f} m** de distancia perpendicular introduce incertidumbre lateral en los espesores exactos "
+                f"someros bajo el tendido; por ello, el perfil híbrido representa una cota geotécnica calibrada de referencia más que una estratigrafía uniforme exacta."
+            )
+
         if total_dur_min < 60.0:
             add_body(
                 f"**Alcance de ventana temporal e iluminación sísmica:** El conjunto analizado comprende **{n_files} archivos continuos ({total_dur_min:.1f} minutos totales)**; "
@@ -1189,15 +1520,14 @@ def build_das_guide_docx(
                 "en la interferometría, pero las direcciones azimutales dominantes de fuente y la convergencia estadística de los modos dispersivos en profundidad "
                 f"(por encima de la sensibilidad conservadora λ_{{máx}}/3 ≈ {z_cons_res:.0f} m y hasta el límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m) deben interpretarse con cautela y contrastarse con lotes de mayor duración."
             )
+        bwd_pct_val = float(real_e.get("mean_bwd_pct", 50.7))
         add_body(
-            "**Acústico vs. Elástico P-SV en TSW-RTM y heterogeneidad de la avalancha s3a:** Como confirman tanto el modelo pseudo-2D como los "
-            "datos reales (Figura 11) y la elevada componente retrodispersada (-x = {:.1f}% en Figura 12b), el subsuelo somero entre Acajutla y "
-            "Sonsonate exhibe una fuerte dispersión lateral producto de los bloques *hummocky* y las depresiones laharíticas de la avalancha "
-            "del volcán de Santa Ana, más que un único plano de falla vertical abrupto de alto contraste. Bajo condiciones elásticas reales con "
-            "superficie libre exacta (σ_{{zz}} = σ_{{xz}} = 0) y razones V_{{p}}/V_{{s}} = 2.40 calibradas bajo el nivel freático, el propagador de "
-            "Levander evita los arcos dipolares acústicos hacia gran profundidad y concentra la correlación en la franja guiada de ondas Rayleigh.".format(
-                real_e.get("mean_bwd_pct", 50.7)
-            )
+            "**Acústico vs. Elástico P-SV en TSW-RTM y heterogeneidad estructural del corredor:** Como confirman tanto el modelo pseudo-2D como los "
+            f"datos reales ({fig_rtm_lbl}) y la elevada componente retrodispersada (-x = {bwd_pct_val:.1f}% en {fig_eng_lbl}b), el subsuelo entre Acajutla y "
+            "Sonsonate exhibe una fuerte transición lateral desde la cuenca costera heterogénea de la avalancha **s3a** hacia las coladas lávicas del piedemonte, "
+            "con intensa dispersión múltiple. Bajo condiciones elásticas reales con superficie libre exacta (σ_{zz} = σ_{xz} = 0) y campos 2D "
+            f"V_{{p}}/V_{{s}}(x, z) = {vp_vs_range[0]:.2f}–{vp_vs_range[1]:.2f} calibrados con el nivel freático y las litofacies de pozo, el propagador de "
+            "Levander evita los arcos dipolares acústicos hacia gran profundidad y concentra la correlación en la franja guiada de ondas Rayleigh."
         )
 
         # =========================================================================
@@ -1205,19 +1535,29 @@ def build_das_guide_docx(
         # =========================================================================
         add_section("6. Conclusiones")
         conc3_lvz = (
-            f"y recupera la caída de velocidad bajo la avalancha **s3a** sin forzar perfiles monótonos (error RMS = {inv_rms:.1f} m/s{rms_pct_inline})."
-            if has_deep_lvz
-            else f"(error RMS = {inv_rms:.1f} m/s{rms_pct_inline}) preservando la inversión somera del pozo y acotando la zona bien resuelta hasta λ_{{máx}}/3 ≈ {z_cons_res:.0f} m (límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m)."
+            f", y al descomponerse por dominios geológicos reduce el desajuste en Acajutla (RMS = {inv_acaj['rms_ms']:.1f} m/s) y Sonsonate (RMS = {inv_sons['rms_ms']:.1f} m/s), cuantificando la transición lateral entre la cuenca marina-piroclástica (V_{{s30}} = {inv_acaj['vs30_ms']:.1f} m/s) y el piedemonte lávico (V_{{s30}} = {inv_sons['vs30_ms']:.1f} m/s)."
+            if (inv_acaj is not None and inv_sons is not None) else
+            (f" y recupera la caída de velocidad bajo la avalancha **s3a** sin forzar perfiles monótonos (error RMS = {inv_rms:.1f} m/s{rms_pct_inline})."
+             if has_deep_lvz
+             else f" (error RMS = {inv_rms:.1f} m/s{rms_pct_inline}) preservando la inversión somera del pozo y acotando la zona bien resuelta hasta λ_{{máx}}/3 ≈ {z_cons_res:.0f} m (límite teórico λ_{{máx}}/2 ≈ {z_max_res:.0f} m).")
         )
-        for idx_c, conc in enumerate((
+        concs = [
             f"La integración geográfica del tendido OPGW ETESAL corrige el exceso de fibra ({total_f_km:.2f} km ópticos vs. {total_g_km:.2f} km en terreno), "
-            f"estableciendo Δx_{{terreno}} = **{dx_ground:.3f} m** y evitando los {ch0} canales iniciales de bobina/curvatura en S/E Acajutla.",
+            f"estableciendo Δx_{{terreno}} = **{dx_ground:.3f} m** y delimitando la ventana activa útil (ch {ch0}–{ch1}, s = {s_win_start_km:.2f}–{s_win_end_km:.2f} km) libre de bobinas en subestaciones.",
             f"La calibración con el Pozo Down-Hole N.º 1 (V_{{s30}} = **{vs30_bh:.1f} m/s**, {cls_bh_es}) corrige el sesgo de la zona ciega somera "
-            f"del DAS (<{z_min_res:.1f} m), recuperando un parámetro híbrido representativo de **V_{{s30}} = {vs30_hyb:.1f} m/s ({cls_hyb_es})** sujeto a la variabilidad lateral de las facies *hummocky*.",
-            f"La inversión no lineal de ondas Rayleigh con matriz delta reducida reproduce la rama fundamental y explica el modo superior **M_{{1}}(f)** por encima de 15 Hz {conc3_lvz}",
-            "El esquema dual **TSW-RTM Elástico P-SV de Levander**, parametrizado con V_{p}/V_{s} medidos en pozo y normalización horizontal por "
-            "profundidad, elimina los arcos dipolares no físicos del propagador acústico 2D y confina la energía migrada al dominio físico de las ondas superficiales.",
-        ), 1):
+            f"del DAS (<{z_min_res:.1f} m) en Acajutla (**V_{{s30}} = {vs30_hyb:.1f} m/s**), mientras el decaimiento lateral (σ_{{x}} = {anchor_decay_m/1000:.1f} km) evita extrapolar artificialmente ese suelo blando hacia las lavas someras de Sonsonate.",
+            f"La inversión no lineal de ondas Rayleigh con matriz delta reducida reproduce la rama fundamental y explica el modo superior **M_{{1}}(f)** por encima de 15 Hz{conc3_lvz}",
+        ]
+        if has_multi_tbl:
+            concs.append(
+                f"La red de **{n_wells_tot} sondeos** valida de forma independiente el gradiente lateral SW→NE observado en las ventanas F-V del DAS y permite "
+                f"construir un campo elástico 2D V_{{p}}/V_{{s}}(x, z) = {vp_vs_range[0]:.2f}–{vp_vs_range[1]:.2f} físicamente consistente con el nivel freático interpolado (z_{{NF}} = {z_nf_range[0]:.1f}–{z_nf_range[1]:.1f} m) y las coladas volcánicas."
+            )
+        concs.append(
+            "El esquema dual **TSW-RTM Elástico P-SV de Levander**, parametrizado con el campo V_{p}/V_{s} calibrado y normalización horizontal por "
+            "profundidad, elimina los arcos dipolares no físicos del propagador acústico 2D y confina la energía migrada al dominio físico de las ondas superficiales."
+        )
+        for idx_c, conc in enumerate(concs, 1):
             add_body(f"**{idx_c}.** {conc}", space_after=4)
 
         # =========================================================================
@@ -1226,16 +1566,20 @@ def build_das_guide_docx(
         add_section("Referencias")
         refs = [
             "Aki, K. (1957). Space and time spectra of stationary stochastic waves, with special reference to microtremors. *Bulletin of the Earthquake Research Institute, University of Tokyo*, 35, 415–456.",
+            "ANDA — Gerencia de Estudios de Recursos Hídricos (2024). *Litología de pozos de plantas de bombeo en Acajutla, Sonsonate, San Antonio del Monte, Izalco y Nahuizalco* (Informes técnicos solicitud UES). Administración Nacional de Acueductos y Alcantarillados, El Salvador.",
             "Backus, G. E. (1962). Long-wave elastic anisotropy produced by horizontal layering. *Journal of Geophysical Research*, 67(11), 4427–4440. https://doi.org/10.1029/JZ067i011p04427",
             "Bensen, G. D., Ritzwoller, M. H., Barmin, M. P., Levshin, A. L., Lin, F., Moschetti, M. P., Shapiro, N. M., & Yang, Y. (2007). Processing seismic ambient noise data to obtain reliable broad-band surface wave dispersion measurements. *Geophysical Journal International*, 169(3), 1239–1260.",
             "Bosse, R. H., Lorenz, W., Merino, A., et al. (1978). *Mapa Geológico de la República de El Salvador, escala 1:100,000*. Misión Geológica Alemana, Hannover.",
             "Buchen, P. W., & Ben-Hador, R. (1996). Free-mode surface-wave computations. *Geophysical Journal International*, 124(3), 869–887.",
             "Cerjan, C., Kosloff, D., Kosloff, R., & Reshef, M. (1985). A nonreflecting boundary condition for discrete acoustic and elastic wave equations. *Geophysics*, 50(4), 705–708.",
+            "Díaz, J. (1974). *Perfil geológico del Pozo Acajutla N.º 5* (Archivo Técnico, junio de 1974). Departamento de Hidrogeología, ANDA, El Salvador.",
             "Dunkin, J. W. (1965). Computation of modal solutions in layered, elastic media at high frequencies. *Bulletin of the Seismological Society of America*, 55(2), 335–358.",
+            "Franco Medina, J. I. (2013). *Análisis litológico del Pozo Colonia La Magdalena, ciudad de Acajutla, Sonsonate*. Administración Nacional de Acueductos y Alcantarillados (ANDA), El Salvador.",
             "Hernández, W. (2019). *Informe análisis geológico del sondeo con recuperación de núcleo de perforación de Acajutla*. Ministerio de Medio Ambiente y Recursos Naturales (MARN), El Salvador.",
             "Kitamura, S. (2016). Tephrochronological data for correlation of distal air-fall tephra from Ilopango Caldera in the central highlands of El Salvador. *Bull. Fac. Soc. Work Hirosaki Gakuin Univ.*, 17, 21–34.",
             "Levander, A. R. (1988). Fourth-order finite-difference P-SV seismograms. *Geophysics*, 53(11), 1425–1436.",
             "Li, H.-P., Li, J.-L., Gu, N., Gao, J., & Zhang, H.-J. (2020). Ambient noise surface wave reverse time migration for fault imaging. *Journal of Geophysical Research: Solid Earth*, 125(12), e2020JB020381. https://doi.org/10.1029/2020JB020381",
+            "Machuca Gómez, W. E. (s.f.). *Descripción litológica y registro eléctrico del pozo exploratorio y de producción en Caserío El Caulote, Cantón Metalío, Acajutla*. Perforaciones Vivas S.A. de C.V., El Salvador.",
             "Mondet, M. (2019). *Estudio sísmico Down Hole — Informe Final Pozo N.º 1 Centro Escolar Santa Águeda, Acajutla* (Cód. 1914e). Studio di Geología e Geofísica Centroamérica (SGG-CA S.A. de C.V.).",
             "Pullinger, C. (1998). *Evolution of the Santa Ana volcanic complex, El Salvador*. M.S. Thesis, Michigan Technological University, 151 pp.",
             "Rose, W. I., Conway, F. M., Pullinger, C. R., Deino, A., & McIntosh, W. C. (1999). An improved age framework for late Quaternary silicic eruptions in northern Central America. *Bulletin of Volcanology*, 61(1), 106–120.",
@@ -1259,7 +1603,7 @@ def build_das_guide_docx(
         doc.add_page_break()
         add_section("Apéndice A. Control espectral F-K individual por archivo")
         n_batches = math.ceil(max(n_files, 1) / 3)
-        fig_range = "Figura A.1" if n_batches == 1 else f"Figura A.1–A.{n_batches}"
+        fig_range = "Figura A.1" if n_batches == 1 else f"Figuras A.1–A.{n_batches}"
         add_body(
             "Para documentar la estabilidad temporal del registro sísmico y la consistencia direccional entre los "
             f"{n_files} archivos continuos HDF5 ({total_dur_min:.1f} min totales) antes del apilado interferométrico, se adjuntan los paneles F-K individuales ({fig_range}) "
